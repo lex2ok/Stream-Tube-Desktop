@@ -392,7 +392,11 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
         return None;
     }
     
-    let model = settings.translate_model.as_deref().unwrap_or("zhipu/glm-4.5-flash");
+    let model = if settings.translate_model.is_empty() {
+        "zhipu/glm-4.5-flash"
+    } else {
+        settings.translate_model.as_str()
+    };
     const SEPARATOR: &str = "\n@@@\n";
     let joined = texts.join(SEPARATOR);
     
