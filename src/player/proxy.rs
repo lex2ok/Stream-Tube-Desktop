@@ -9,6 +9,8 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, OnceLock};
+use std::fs;
+use std::path::Path;
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
 const CHUNK: u64 = 8 << 20;
@@ -381,6 +383,69 @@ fn translate_texts(texts: &[String], tl: &str) -> Option<Vec<String>> {
     (parts.len() == texts.len()).then_some(parts)
 }
 
+/// Translate texts using LLM via Magpie gateway (OpenAI compatible)
+fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
+    let settings = crate::store::settings_snapshot();
+    
+    // Check if LLM translation is enabled
+    if settings.translate_api_url.is_empty() || settings.translate_api_key.is_empty() {
+        return None;
+    }
+    
+    let model = settings.translate_model.as_deref().unwrap_or("zhipu/glm-4.5-flash");
+    const SEPARATOR: &str = "\n@@@\n";
+    let joined = texts.join(SEPARATOR);
+    
+    // Build the request body for OpenAI-compatible API
+    let request_body = serde_json::json!({
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": "You are a professional translator. Translate the following text captions to the target language. Preserve the original formatting and timing cues. Return only the translated text, separated by exact newlines."
+            },
+            {
+                "role": "user", 
+                "content": format!("Translate these text captions to {}: {}", tl, joined)
+            }
+        ],
+        "max_tokens": 4000,
+        "temperature": 0.3
+    });
+    
+    // Make the API request
+    let client = reqwest::blocking::Client::new();
+    let response = client
+        .post(&settings.translate_api_url)
+        .header("Authorization", format!("Bearer {}", settings.translate_api_key))
+        .header("Content-Type", "application/json")
+        .json(&request_body)
+        .send();
+    
+    match response {
+        Ok(resp) if resp.status().is_success() => {
+            match resp.json::<serde_json::Value>() {
+                Ok(json) => {
+                    if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
+                        let translated = content.trim();
+                        let parts: Vec<String> = translated
+                            .split("@@@")
+                            .map(|part| part.trim().to_string())
+                            .collect();
+                        if parts.len() == texts.len() {
+                            return Some(parts);
+                        }
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
+        _ => return None,
+    }
+    
+    None
+}
+
 /// Fallback for a synthesized tlang track YouTube refuses to serve (the
 /// translated timedtext endpoint is widely 429-limited): fetch the source
 /// track instead, render it (rolling-caption fix included), and translate the
@@ -395,9 +460,22 @@ fn translated_caption_fallback(url: &str, auto: bool) -> Option<String> {
         return None;
     }
     let tl = google_tl(&tlang).to_string();
+    
     Some(
         super::captions::translate_rendered_webvtt(&rendered, &mut |texts| {
-            translate_texts(texts, &tl)
+            // Try LLM translation first, then Google gtx, then fallback to English
+            if let Some(llm_translated) = translate_texts_llm(texts, &tl) {
+                return llm_translated;
+            }
+            if let Some(gtx_translated) = translate_texts(texts, &tl) {
+                return gtx_translated;
+            }
+            // If both fail, return English (fallback to source language)
+            translate_texts(texts, "en")
+                .or_else(|| {
+                    // If English translation also fails, return original texts
+                    Some(texts.to_vec())
+                })
         })
         .unwrap_or(rendered),
     )

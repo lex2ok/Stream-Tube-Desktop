@@ -211,6 +211,10 @@ pub struct Settings {
     pub only_youtube_playlists_in_save: bool,
     /// delete the downloaded installer/package after updating
     pub delete_installer_after_update: bool,
+    /// LLM translation settings
+    pub translate_api_url: String,
+    pub translate_api_key: String,
+    pub translate_model: String,
 }
 
 impl Default for Settings {
@@ -304,6 +308,9 @@ impl Default for Settings {
             always_show_tab_bar: false,
             only_youtube_playlists_in_save: false,
             delete_installer_after_update: true,
+            translate_api_url: String::new(),
+            translate_api_key: String::new(),
+            translate_model: String::new(),
             download_dir: dirs::download_dir()
                 .map(|d| d.join("Stream Tube").to_string_lossy().into_owned())
                 .unwrap_or_default(),
