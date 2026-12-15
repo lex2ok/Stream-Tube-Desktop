@@ -298,7 +298,9 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
     // Browse (home/search/channel feeds) is the request that surfaces as
     // "Couldn't reach YouTube" when a proxied connection hangs: fail fast
     // per attempt and retry on a fresh connection with backoff.
-    let is_browse = url.contains("/youtubei/v1/browse");
+    let is_browse = url.contains("/youtubei/v1/browse")
+        || url.contains("/youtubei/v1/player")
+        || url.contains("/youtubei/v1/next");
     let attempts: u32 = if is_browse { 3 } else { 1 };
     let mut last_err: Option<anyhow::Error> = None;
     for attempt in 1..=attempts {

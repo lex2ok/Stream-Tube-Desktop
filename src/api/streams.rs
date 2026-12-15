@@ -256,6 +256,18 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
                 Ok(info) => return Ok(info),
                 Err(e) => e,
             };
+            // Anonymous bot check: the other Innertube clients will be refused
+            // the same way and each costs a long timeout, so hand over to
+            // yt-dlp (with its JS runtime) immediately.
+            if !signed_in && needs_sign_in(&format!("{vision_err:#}")) {
+                match ytdlp_streams(video_id) {
+                    Ok(info) => return Ok(info),
+                    Err(e) => {
+                        crate::api::http::diag_log(&format!("yt-dlp fast-path failed: {e:#}"));
+                        return Err(anyhow!("{vision_err}\nyt-dlp: {e}"));
+                    }
+                }
+            }
             if signed_in {
                 match tv(video_id) {
                     Ok(info) => return Ok(info),

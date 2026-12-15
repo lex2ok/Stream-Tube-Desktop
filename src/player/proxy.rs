@@ -9,8 +9,6 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, OnceLock};
-use std::fs;
-use std::path::Path;
 
 const FIRST_CHUNK: u64 = 1 << 20; // small first chunk: fast start and seeks
 const CHUNK: u64 = 8 << 20;
@@ -417,37 +415,22 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
         "temperature": 0.3
     });
     
-    // Make the API request
-    let client = reqwest::blocking::Client::new();
-    let response = client
-        .post(&settings.translate_api_url)
-        .header("Authorization", format!("Bearer {}", settings.translate_api_key))
-        .header("Content-Type", "application/json")
-        .json(&request_body)
-        .send();
-    
-    match response {
-        Ok(resp) if resp.status().is_success() => {
-            match resp.json::<serde_json::Value>() {
-                Ok(json) => {
-                    if let Some(content) = json["choices"][0]["message"]["content"].as_str() {
-                        let translated = content.trim();
-                        let parts: Vec<String> = translated
-                            .split("@@@")
-                            .map(|part| part.trim().to_string())
-                            .collect();
-                        if parts.len() == texts.len() {
-                            return Some(parts);
-                        }
-                    }
-                }
-                Err(_) => return None,
-            }
-        }
-        _ => return None,
-    }
-    
-    None
+    // Reuse the app's proxied HTTP agent; no extra dependency.
+    let base = settings.translate_api_url.trim_end_matches('/');
+    let url = if base.ends_with("/chat/completions") {
+        base.to_string()
+    } else {
+        format!("{base}/chat/completions")
+    };
+    let auth = format!("Bearer {}", settings.translate_api_key);
+    let json = crate::api::http::post_json(&url, &request_body, &[("Authorization", &auth)]).ok()?;
+    let content = json["choices"][0]["message"]["content"].as_str()?;
+    let parts: Vec<String> = content
+        .trim()
+        .split("@@@")
+        .map(|part| part.trim().to_string())
+        .collect();
+    (parts.len() == texts.len()).then_some(parts)
 }
 
 /// Fallback for a synthesized tlang track YouTube refuses to serve (the
@@ -469,10 +452,10 @@ fn translated_caption_fallback(url: &str, auto: bool) -> Option<String> {
         super::captions::translate_rendered_webvtt(&rendered, &mut |texts| {
             // Try LLM translation first, then Google gtx, then fallback to English
             if let Some(llm_translated) = translate_texts_llm(texts, &tl) {
-                return llm_translated;
+                return Some(llm_translated);
             }
             if let Some(gtx_translated) = translate_texts(texts, &tl) {
-                return gtx_translated;
+                return Some(gtx_translated);
             }
             // If both fail, return English (fallback to source language)
             translate_texts(texts, "en")
