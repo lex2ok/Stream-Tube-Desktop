@@ -306,6 +306,103 @@ fn render_caption(raw: &str, auto: bool, srv3_url: Option<&str>) -> Option<(Stri
     }
 }
 
+/// Split a timedtext URL's `tlang=<language>` parameter off, returning the
+/// source-track URL and the requested translation language. `None` when the
+/// URL carries no tlang (a real track, not a synthesized translated one).
+fn strip_tlang(url: &str) -> Option<(String, String)> {
+    let (base, query) = url.split_once('?')?;
+    let mut tlang = None;
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|part| match part.strip_prefix("tlang=") {
+            Some(value) => {
+                tlang = Some(value.to_string());
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let tlang = tlang.filter(|value| !value.is_empty())?;
+    Some((format!("{base}?{}", kept.join("&")), tlang))
+}
+
+/// Google Translate's free endpoint wants its own codes for Chinese scripts.
+fn google_tl(tlang: &str) -> &str {
+    match tlang {
+        "zh-Hans" => "zh-CN",
+        "zh-Hant" => "zh-TW",
+        other => other,
+    }
+}
+
+fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+/// Parse a translate_a/single response: `[[["translated","source",...],...],...]`
+/// where the translated text may be split across segments.
+fn parse_gtx_response(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    let segments = value.get(0)?.as_array()?;
+    let mut out = String::new();
+    for segment in segments {
+        if let Some(text) = segment.get(0).and_then(|t| t.as_str()) {
+            out.push_str(text);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Translate a batch of cue texts in one request, joined by a separator line
+/// the endpoint preserves verbatim. `None` on any failure or count mismatch.
+fn translate_texts(texts: &[String], tl: &str) -> Option<Vec<String>> {
+    const SEPARATOR: &str = "\n@@@\n";
+    let joined = texts.join(SEPARATOR);
+    let url = format!(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl={}&dt=t&q={}",
+        percent_encode(tl),
+        percent_encode(&joined)
+    );
+    let body = crate::api::http::get_text(&url).ok()?;
+    let translated = parse_gtx_response(&body)?;
+    let parts: Vec<String> = translated
+        .split("@@@")
+        .map(|part| part.trim().to_string())
+        .collect();
+    (parts.len() == texts.len()).then_some(parts)
+}
+
+/// Fallback for a synthesized tlang track YouTube refuses to serve (the
+/// translated timedtext endpoint is widely 429-limited): fetch the source
+/// track instead, render it (rolling-caption fix included), and translate the
+/// clean cues in-app. Translation failure still yields the source-language
+/// captions rather than none.
+fn translated_caption_fallback(url: &str, auto: bool) -> Option<String> {
+    let (source_url, tlang) = strip_tlang(url)?;
+    let raw = crate::api::http::get_bytes(&source_url, &[]).ok()?;
+    let text = std::str::from_utf8(&raw).ok()?;
+    let rendered = super::captions::render_webvtt(text, auto)?;
+    if !rendered.contains("-->") {
+        return None;
+    }
+    let tl = google_tl(&tlang).to_string();
+    Some(
+        super::captions::translate_rendered_webvtt(&rendered, &mut |texts| {
+            translate_texts(texts, &tl)
+        })
+        .unwrap_or(rendered),
+    )
+}
+
 type CaptionBody = (Arc<[u8]>, &'static str);
 
 // mpv can probe and reopen the same caption track; keep its ranges consistent. `key` is the
@@ -316,11 +413,23 @@ fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Opt
     if let Some(body) = CACHE.lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
         return Some(body);
     }
-    let raw = crate::api::http::get_bytes(url, &[]).ok()?;
-    let (bytes, mime, cache) = std::str::from_utf8(&raw)
-        .ok()
-        .and_then(|text| render_caption(text, auto, srv3_url))
-        .map_or((raw, "text/vtt", true), |(text, mime, cache)| (text.into_bytes(), mime, cache));
+    let primary = crate::api::http::get_bytes(url, &[]).ok().and_then(|raw| {
+        std::str::from_utf8(&raw)
+            .ok()
+            .and_then(|text| render_caption(text, auto, srv3_url))
+            .filter(|(text, _, _)| text.contains("-->") || text.contains("<timedtext"))
+            .map(|(text, mime, cache)| (text.into_bytes(), mime, cache))
+            .or_else(|| {
+                // Unrenderable body (e.g. an HTML refusal page): only a real
+                // track keeps the old pass-it-to-mpv behavior; a tlang track
+                // goes through the in-app translation fallback below.
+                strip_tlang(url).is_none().then_some((raw, "text/vtt", true))
+            })
+    });
+    let (bytes, mime, cache) = match primary {
+        Some(body) => body,
+        None => (translated_caption_fallback(url, auto)?.into_bytes(), "text/vtt", true),
+    };
     let body: CaptionBody = (bytes.into(), mime);
     if cache && body.0.len() <= MAX_CACHE {
         let mut cache = CACHE.lock();
@@ -1129,6 +1238,47 @@ fn fetch_bytes(url: &str) -> Option<Body> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod translated_caption_tests {
+    use super::{google_tl, parse_gtx_response, percent_encode, strip_tlang};
+
+    #[test]
+    fn strip_tlang_recovers_source_url() {
+        assert_eq!(
+            strip_tlang("https://www.youtube.com/api/timedtext?v=x&fmt=vtt&tlang=zh-Hans"),
+            Some((
+                "https://www.youtube.com/api/timedtext?v=x&fmt=vtt".to_string(),
+                "zh-Hans".to_string()
+            ))
+        );
+        assert_eq!(
+            strip_tlang("https://www.youtube.com/api/timedtext?tlang=ja&fmt=vtt"),
+            Some((
+                "https://www.youtube.com/api/timedtext?fmt=vtt".to_string(),
+                "ja".to_string()
+            ))
+        );
+        assert_eq!(strip_tlang("https://www.youtube.com/api/timedtext?v=x&fmt=vtt"), None);
+        assert_eq!(strip_tlang("https://example.com/no-query"), None);
+    }
+
+    #[test]
+    fn google_tl_and_encoding() {
+        assert_eq!(google_tl("zh-Hans"), "zh-CN");
+        assert_eq!(google_tl("zh-Hant"), "zh-TW");
+        assert_eq!(google_tl("ja"), "ja");
+        assert_eq!(percent_encode("a b\n@@@"), "a%20b%0A%40%40%40");
+    }
+
+    #[test]
+    fn parse_gtx_joins_segments() {
+        let body = r#"[[["你好世界，","Hello world,",null,null,3],["这是一个测试。","this is a test.",null,null,3]],null,"en"]"#;
+        assert_eq!(parse_gtx_response(body).unwrap(), "你好世界，这是一个测试。");
+        assert_eq!(parse_gtx_response("not json"), None);
+        assert_eq!(parse_gtx_response("[[],null,\"en\"]"), None);
+    }
 }
 
 #[cfg(test)]

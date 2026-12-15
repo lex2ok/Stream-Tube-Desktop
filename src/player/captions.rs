@@ -580,6 +580,81 @@ pub(super) fn render_webvtt(raw: &str, auto: bool) -> Option<String> {
     Some(out)
 }
 
+/// Translate the cue texts of an already-rendered WebVTT track (the output of
+/// `render_webvtt`, so rolling ASR repetition is already removed and each cue is
+/// clean standalone text), keeping every timestamp. `translate` is called with
+/// batches of cue texts and must return the same number of texts; a batch that
+/// fails or returns a mismatched count keeps its original text. Returns `None`
+/// when the input is not rendered WebVTT or every batch failed, so the caller
+/// can fall back to the untranslated track.
+pub(super) fn translate_rendered_webvtt(
+    rendered: &str,
+    translate: &mut dyn FnMut(&[String]) -> Option<Vec<String>>,
+) -> Option<String> {
+    const MAX_BATCH_CHARS: usize = 1200;
+    let mut cues: Vec<(&str, String)> = Vec::new();
+    for block in rendered.split("\n\n") {
+        let block = block.trim_matches('\n');
+        if block.is_empty() || block == "WEBVTT" {
+            continue;
+        }
+        let (header, payload) = block.split_once('\n')?;
+        if !header.contains("-->") {
+            return None;
+        }
+        let text = payload
+            .replace("&nbsp;", " ")
+            .replace("&lt;", "<")
+            .replace("&gt;", ">")
+            .replace("&amp;", "&")
+            .replace('\u{200b}', "")
+            .split('\n')
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        cues.push((header, text));
+    }
+    if cues.is_empty() {
+        return None;
+    }
+    let mut translated: Vec<String> = Vec::with_capacity(cues.len());
+    let mut any = false;
+    let mut start = 0;
+    while start < cues.len() {
+        let mut end = start;
+        let mut chars = 0;
+        while end < cues.len() && (end == start || chars + cues[end].1.chars().count() <= MAX_BATCH_CHARS) {
+            chars += cues[end].1.chars().count();
+            end += 1;
+        }
+        let batch: Vec<String> = cues[start..end].iter().map(|(_, text)| text.clone()).collect();
+        match translate(&batch).filter(|out| out.len() == batch.len()) {
+            Some(out) => {
+                any = true;
+                translated.extend(out);
+            }
+            None => translated.extend(batch),
+        }
+        start = end;
+    }
+    if !any {
+        return None;
+    }
+    let mut out = String::from("WEBVTT\n\n");
+    for ((header, _), text) in cues.iter().zip(&translated) {
+        if text.trim().is_empty() {
+            continue;
+        }
+        let text = wrap_points(&wrap_lines(text.trim()));
+        writeln!(out, "{header}\n{}\n", escape_payload(&text)).ok()?;
+        if out.len() > MAX_OUTPUT_BYTES {
+            return None;
+        }
+    }
+    Some(out)
+}
+
 pub(super) fn write_http_response(
     out: &mut impl std::io::Write,
     body: &[u8],
@@ -677,6 +752,45 @@ mod tests {
             "WEBVTT\n\n\
 00:00:00.000 --> 00:00:01.000\nOh\n\n\
 00:00:01.000 --> 00:00:02.000\n, oh\n\n"
+        );
+    }
+
+    #[test]
+    fn translate_rendered_keeps_timestamps_and_batches() {
+        let rendered = "WEBVTT\n\n\
+00:00:00.000 --> 00:00:01.000\nHello &amp; welcome\n\n\
+00:00:01.000 --> 00:00:02.500\nSecond line\nwrapped here\n\n";
+        let mut batches = Vec::new();
+        let out = super::translate_rendered_webvtt(rendered, &mut |texts| {
+            batches.push(texts.to_vec());
+            Some(texts.iter().map(|t| format!("译:{t}")).collect())
+        })
+        .unwrap();
+        assert_eq!(batches, vec![vec!["Hello & welcome", "Second line wrapped here"]]);
+        assert_eq!(
+            out,
+            "WEBVTT\n\n\
+00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\n\n\
+00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\n\n"
+        );
+    }
+
+    #[test]
+    fn translate_rendered_falls_back_per_batch_and_wholly() {
+        let rendered = "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\nHello\n\n";
+        // Mismatched count: batch keeps original text, and with no successful
+        // batch the whole translation reports failure.
+        assert_eq!(
+            super::translate_rendered_webvtt(rendered, &mut |_| Some(vec![])),
+            None
+        );
+        assert_eq!(
+            super::translate_rendered_webvtt(rendered, &mut |_| None),
+            None
+        );
+        assert_eq!(
+            super::translate_rendered_webvtt("not vtt", &mut |t| Some(t.to_vec())),
+            None
         );
     }
 }
