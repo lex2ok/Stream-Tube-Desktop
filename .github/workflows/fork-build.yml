@@ -1,0 +1,39 @@
+name: Fork build (Windows installer)
+
+# Personal fork only: package the Windows installer on every push to main and
+# publish it to a rolling "fork-build" release for easy download.
+on:
+  push:
+    branches: [main]
+    paths: ["src/**", "Cargo.toml", "Cargo.lock", "build.rs", "assets/**", "installer/**", ".github/workflows/fork-build.yml", ".github/workflows/windows.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    uses: ./.github/workflows/windows.yml
+    with:
+      package: true
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          name: windows-x64
+          path: dist
+
+      - name: Publish installer to fork-build release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          if ! gh release view fork-build --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create fork-build --repo "$GITHUB_REPOSITORY" \
+              --title "Fork build (auto-translated captions)" \
+              --notes "Personal fork build with auto-translated caption track (tlang). Rolling release, updated on every push to main."
+          fi
+          gh release upload fork-build dist/*-setup.exe --repo "$GITHUB_REPOSITORY" --clobber
