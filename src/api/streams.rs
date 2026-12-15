@@ -1314,6 +1314,17 @@ pub fn hide_window(cmd: &mut Command) {
     let _ = cmd;
 }
 
+
+/// PATH without entries that no longer exist: a stale junction in PATH makes
+/// yt-dlp die with WinError 448 while it scans for JS runtimes.
+fn sanitized_path() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept: Vec<_> = std::env::split_paths(&path)
+        .filter(|p| p.is_dir())
+        .collect();
+    std::env::join_paths(kept).unwrap_or(path)
+}
+
 pub fn ytdlp_streams(video_id: &str) -> Result<StreamInfo> {
     ytdlp_streams_with(video_id, None)
 }
@@ -1374,6 +1385,7 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
     }
     cmd.args(crate::api::jsc::ytdlp_runtime_args());
     cmd.env("PYTHONIOENCODING", "utf-8");
+    cmd.env("PATH", sanitized_path());
     cmd.arg(format!("https://www.youtube.com/watch?v={video_id}"));
     hide_window(&mut cmd);
     let out = cmd.output()?;
@@ -1382,6 +1394,7 @@ fn ytdlp_streams_with(video_id: &str, cookies: Option<&std::path::Path>) -> Resu
         let mut retry = Command::new(cmd.get_program());
         retry.args(cmd.get_args()).arg("--extractor-args").arg(crate::downloads::YTDLP_IOS);
         retry.env("PYTHONIOENCODING", "utf-8");
+        retry.env("PATH", sanitized_path());
         hide_window(&mut retry);
         if let Ok(o) = retry.output() {
             if let Ok(info) = ytdlp_inventory(video_id, &o) {
