@@ -85,7 +85,7 @@ fn add_translated_caption_track(captions: &mut Vec<CaptionTrack>, target: &str) 
         format!("{joined}{sep}tlang={tlang}")
     };
     let name = match target {
-        "zh-CN" | "zh-Hans" => "简体中文（自动翻译）".to_string(),
+        "zh" | "zh-CN" | "zh-Hans" => "简体中文（自动翻译）".to_string(),
         "zh-TW" | "zh-HK" | "zh-Hant" => "繁體中文（自動翻譯）".to_string(),
         _ => {
             let label = crate::locale::CAPTION_LANGUAGES
@@ -112,8 +112,13 @@ fn add_translated_caption_track(captions: &mut Vec<CaptionTrack>, target: &str) 
 /// parameter expects.
 fn tlang_code(target: &str) -> String {
     match target {
-        "zh-CN" | "zh-Hans" | "zh-SG" => "zh-Hans".to_string(),
+        // settings may carry the bare app-language code "zh"; tlang=zh
+        // returns an empty track, only zh-Hans/zh-Hant work
+        "zh" | "zh-CN" | "zh-Hans" | "zh-SG" => "zh-Hans".to_string(),
         "zh-TW" | "zh-HK" | "zh-Hant" => "zh-Hant".to_string(),
+        // regional variants YouTube has no tlang code for
+        "en-GB" | "en-IN" => "en".to_string(),
+        "fr-CA" => "fr".to_string(),
         other => other.strip_suffix("-orig").unwrap_or(other).to_string(),
     }
 }
@@ -1706,10 +1711,24 @@ mod tests {
 
     #[test]
     fn tlang_code_mapping() {
+        assert_eq!(tlang_code("zh"), "zh-Hans");
         assert_eq!(tlang_code("zh-CN"), "zh-Hans");
         assert_eq!(tlang_code("zh-HK"), "zh-Hant");
+        assert_eq!(tlang_code("en-GB"), "en");
+        assert_eq!(tlang_code("fr-CA"), "fr");
         assert_eq!(tlang_code("ja"), "ja");
         assert_eq!(tlang_code("en-orig"), "en");
+    }
+
+    #[test]
+    fn translated_track_for_bare_zh_settings_code() {
+        // settings captions_lang can be the bare app-language code "zh"
+        let mut captions = vec![track("en", true)];
+        add_translated_caption_track(&mut captions, "zh");
+        let t = captions.last().unwrap();
+        assert_eq!(t.lang, "zh");
+        assert_eq!(t.name, "简体中文（自动翻译）");
+        assert!(t.url.ends_with("&fmt=vtt&tlang=zh-Hans"), "{}", t.url);
     }
 
     /// STREAMTUBE_TEST_VIDEO=<id refused over one family> STREAMTUBE_TEST_IPV4_ONLY=0|1
