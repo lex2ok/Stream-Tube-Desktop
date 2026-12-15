@@ -275,14 +275,87 @@ pub fn get_json_status(url: &str) -> Result<(u16, Value)> {
     Ok((status, serde_json::from_str(&text).unwrap_or(Value::Null)))
 }
 
+/// Append one diagnostic line to diag.log in the data dir. Callers must not
+/// pass cookies, tokens or signed URLs (strip query strings first).
+pub fn diag_log(msg: &str) {
+    use std::io::Write;
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = crate::store::data_dir().join("diag.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(f, "[{secs}] {msg}");
+    }
+}
+
+fn url_no_query(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
 pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Value> {
-    let mut req = agent().post(url).header("Content-Type", "application/json");
+    let payload = serde_json::to_vec(body)?;
+    // Browse (home/search/channel feeds) is the request that surfaces as
+    // "Couldn't reach YouTube" when a proxied connection hangs: fail fast
+    // per attempt and retry on a fresh connection with backoff.
+    let is_browse = url.contains("/youtubei/v1/browse");
+    let attempts: u32 = if is_browse { 3 } else { 1 };
+    let mut last_err: Option<anyhow::Error> = None;
+    for attempt in 1..=attempts {
+        let started = std::time::Instant::now();
+        match post_json_once(url, &payload, headers, is_browse) {
+            Ok(v) => {
+                if attempt > 1 {
+                    diag_log(&format!(
+                        "post_json {} attempt {attempt}/{attempts} ok in {}ms",
+                        url_no_query(url),
+                        started.elapsed().as_millis()
+                    ));
+                }
+                return Ok(v);
+            }
+            Err(e) => {
+                diag_log(&format!(
+                    "post_json {} attempt {attempt}/{attempts} failed in {}ms: {:#}",
+                    url_no_query(url),
+                    started.elapsed().as_millis(),
+                    e
+                ));
+                let msg = format!("{e:#}");
+                let http_4xx = (400..500).any(|s| msg.contains(&format!("HTTP {s}")));
+                last_err = Some(e);
+                if attempt == attempts || (http_4xx && !msg.contains("HTTP 429")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(800 * u64::from(attempt)));
+            }
+        }
+    }
+    Err(last_err.expect("at least one attempt"))
+}
+
+fn post_json_once(
+    url: &str,
+    payload: &[u8],
+    headers: &[(&str, &str)],
+    fail_fast: bool,
+) -> Result<Value> {
+    let mut req = if fail_fast {
+        agent()
+            .post(url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(12)))
+            .build()
+    } else {
+        agent().post(url)
+    }
+    .header("Content-Type", "application/json");
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
     let mut resp = req
-        .send(serde_json::to_vec(body)?)
-        .with_context(|| format!("POST {url}"))?;
+        .send(payload)
+        .with_context(|| format!("POST {}", url_no_query(url)))?;
     let status = resp.status().as_u16();
     let text = resp
         .body_mut()

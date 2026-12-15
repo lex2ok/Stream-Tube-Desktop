@@ -387,6 +387,11 @@ pub fn incognito_state(subtitle: &str, cx: &App) -> Div {
 /// One readable line instead of raw HTTP bodies or error chains.
 pub fn friendly_error(err: &str) -> String {
     use crate::i18n::{t, tf};
+    // Keep the raw error the friendly line replaces, for diagnosis.
+    // Truncated and query-stripped so signed URLs never land in the log.
+    let raw: String = err.chars().take(300).collect();
+    let raw = raw.split('?').next().unwrap_or(&raw).replace('\n', " | ");
+    crate::api::http::diag_log(&format!("friendly_error raw: {raw}"));
     let lower = err.to_ascii_lowercase();
     let status = lower
         .split("http ")
