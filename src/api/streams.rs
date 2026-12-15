@@ -17,6 +17,14 @@ const VR_UA: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U
 /// request carries a PO token, so in "auto" mode yt-dlp provides the formats
 /// while the fast Innertube call contributes storyboards and captions.
 pub fn get_streams(video_id: &str) -> Result<StreamInfo> {
+    let mut info = get_streams_cached(video_id)?;
+    // Applied on every return (not baked into the cache) so changing the
+    // caption language in Settings takes effect without waiting out the TTL.
+    add_translated_caption_track(&mut info.captions, &crate::store::settings_snapshot().captions_lang);
+    Ok(info)
+}
+
+fn get_streams_cached(video_id: &str) -> Result<StreamInfo> {
     if let Some(info) = cache_get(video_id) {
         return Ok(info);
     }
@@ -29,6 +37,85 @@ pub fn get_streams(video_id: &str) -> Result<StreamInfo> {
     let info = resolve(video_id)?;
     cache_put(video_id, &info);
     Ok(info)
+}
+
+
+/// YouTube serves an on-demand translation of a caption track when the
+/// timedtext URL carries `tlang=<language>` — this is what the web player's
+/// "Auto-translate" subtitle option uses. The parsers above only keep real
+/// tracks, so a video without a track in the preferred caption language gets
+/// no subtitles in that language at all. Synthesize the translated track
+/// here, at the one choke point every backend (Innertube clients and yt-dlp)
+/// flows through.
+fn add_translated_caption_track(captions: &mut Vec<CaptionTrack>, target: &str) {
+    let target = target.trim();
+    if target.is_empty() || target.eq_ignore_ascii_case(crate::locale::ORIGINAL_CAPTION_LANG) {
+        return;
+    }
+    let base = |code: &str| {
+        code.strip_suffix("-orig")
+            .unwrap_or(code)
+            .split('-')
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+    };
+    let target_base = base(target);
+    // a real track in the target language already exists (zh-Hans counts for
+    // zh-CN, en counts for en-GB, ...)
+    if captions.iter().any(|c| base(&c.lang) == target_base) {
+        return;
+    }
+    // Prefer the original-language ASR track as the translation source, then
+    // any ASR track, then a manual track.
+    let source = captions
+        .iter()
+        .find(|c| c.auto && c.lang.ends_with("-orig") && base(&c.lang) != target_base)
+        .or_else(|| captions.iter().find(|c| c.auto && base(&c.lang) != target_base))
+        .or_else(|| captions.iter().find(|c| base(&c.lang) != target_base));
+    let Some(source) = source else { return };
+    let tlang = tlang_code(target);
+    let with_tlang = |url: &str| {
+        let stripped: Vec<&str> = url
+            .split('&')
+            .filter(|part| !part.starts_with("tlang=") && !part.contains("?tlang="))
+            .collect();
+        let joined = stripped.join("&");
+        let sep = if joined.contains('?') { "&" } else { "?" };
+        format!("{joined}{sep}tlang={tlang}")
+    };
+    let name = match target {
+        "zh-CN" | "zh-Hans" => "简体中文（自动翻译）".to_string(),
+        "zh-TW" | "zh-HK" | "zh-Hant" => "繁體中文（自動翻譯）".to_string(),
+        _ => {
+            let label = crate::locale::CAPTION_LANGUAGES
+                .iter()
+                .find(|(code, _)| code.eq_ignore_ascii_case(target))
+                .map(|(_, label)| *label)
+                .unwrap_or(target);
+            format!("{label} (auto-translated)")
+        }
+    };
+    captions.push(CaptionTrack {
+        json3_url: source.json3_url.as_deref().map(with_tlang),
+        // styled srv3 rendering does not apply to a translated track
+        srv3_url: None,
+        lang: target.to_string(),
+        name,
+        url: with_tlang(&source.url),
+        // auto=true routes through the rolling-caption fix in the local proxy
+        auto: true,
+    });
+}
+
+/// Maps a settings caption-language code to the code YouTube's `tlang`
+/// parameter expects.
+fn tlang_code(target: &str) -> String {
+    match target {
+        "zh-CN" | "zh-Hans" | "zh-SG" => "zh-Hans".to_string(),
+        "zh-TW" | "zh-HK" | "zh-Hant" => "zh-Hant".to_string(),
+        other => other.strip_suffix("-orig").unwrap_or(other).to_string(),
+    }
 }
 
 /// Starts resolving streams in the background (e.g. when hovering a thumbnail).
@@ -1571,6 +1658,60 @@ pub fn mpv_source(video: Option<&StreamFormat>, audio: Option<&StreamFormat>, du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track(lang: &str, auto: bool) -> CaptionTrack {
+        CaptionTrack {
+            json3_url: Some(format!("https://www.youtube.com/api/timedtext?v=x&lang={lang}&fmt=json3")),
+            srv3_url: Some(format!("https://www.youtube.com/api/timedtext?v=x&lang={lang}&fmt=srv3")),
+            lang: lang.into(),
+            name: lang.into(),
+            url: format!("https://www.youtube.com/api/timedtext?v=x&lang={lang}&fmt=vtt"),
+            auto,
+        }
+    }
+
+    #[test]
+    fn translated_track_synthesized_when_target_missing() {
+        let mut captions = vec![track("en", true)];
+        add_translated_caption_track(&mut captions, "zh-CN");
+        assert_eq!(captions.len(), 2);
+        let t = &captions[1];
+        assert_eq!(t.lang, "zh-CN");
+        assert!(t.auto);
+        assert!(t.srv3_url.is_none());
+        assert!(t.url.ends_with("&fmt=vtt&tlang=zh-Hans"), "{}", t.url);
+        assert!(t.json3_url.as_deref().unwrap().ends_with("&fmt=json3&tlang=zh-Hans"));
+    }
+
+    #[test]
+    fn translated_track_skipped_when_real_track_exists() {
+        // zh-Hans is a real Simplified Chinese track; no synthesis for zh-CN
+        let mut captions = vec![track("en", true), track("zh-Hans", false)];
+        add_translated_caption_track(&mut captions, "zh-CN");
+        assert_eq!(captions.len(), 2);
+        // "original" preference never synthesizes
+        let mut captions = vec![track("en", true)];
+        add_translated_caption_track(&mut captions, "original");
+        assert_eq!(captions.len(), 1);
+    }
+
+    #[test]
+    fn translated_track_prefers_original_asr_source() {
+        let mut captions = vec![track("ja", false), track("en-orig", true), track("en", true)];
+        add_translated_caption_track(&mut captions, "zh-TW");
+        let t = captions.last().unwrap();
+        assert!(t.url.contains("lang=en-orig"), "{}", t.url);
+        assert!(t.url.ends_with("&tlang=zh-Hant"), "{}", t.url);
+    }
+
+    #[test]
+    fn tlang_code_mapping() {
+        assert_eq!(tlang_code("zh-CN"), "zh-Hans");
+        assert_eq!(tlang_code("zh-HK"), "zh-Hant");
+        assert_eq!(tlang_code("ja"), "ja");
+        assert_eq!(tlang_code("en-orig"), "en");
+    }
+
     /// STREAMTUBE_TEST_VIDEO=<id refused over one family> STREAMTUBE_TEST_IPV4_ONLY=0|1
     #[test]
     #[ignore]
