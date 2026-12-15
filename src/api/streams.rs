@@ -259,7 +259,18 @@ fn resolve_anonymous(video_id: &str) -> Result<StreamInfo> {
             // Anonymous bot check: the other Innertube clients will be refused
             // the same way and each costs a long timeout, so hand over to
             // yt-dlp (with its JS runtime) immediately.
-            if !signed_in && needs_sign_in(&format!("{vision_err:#}")) {
+            if needs_sign_in(&format!("{vision_err:#}")) && (!signed_in || crate::api::web::connected()) {
+                // A connected browser session goes straight to yt-dlp with its
+                // cookies: the anonymous attempt only earns another bot check.
+                if let Some(signed) = ytdlp_signed_in(video_id) {
+                    match signed {
+                        Ok(info) => return Ok(info),
+                        Err(e) => {
+                            crate::api::http::diag_log(&format!("yt-dlp signed-in fast-path failed: {e:#}"));
+                            return Err(anyhow!("{vision_err}\nyt-dlp (signed in): {e}"));
+                        }
+                    }
+                }
                 match ytdlp_streams(video_id) {
                     Ok(info) => return Ok(info),
                     Err(e) => {
@@ -1347,9 +1358,15 @@ pub(crate) fn needs_sign_in(error: &str) -> bool {
 /// yt-dlp with the browser sign-in's cookies, for videos YouTube only plays to a
 /// signed-in account. None when the browser sign-in isn't connected.
 fn ytdlp_signed_in(video_id: &str) -> Option<Result<StreamInfo>> {
-    let cookies = crate::api::web::write_cookies_file()?;
+    let Some(cookies) = crate::api::web::write_cookies_file() else {
+        crate::api::http::diag_log("yt-dlp signed-in skipped: no browser session cookies file");
+        return None;
+    };
     let res = ytdlp_streams_with(video_id, Some(&cookies));
     let _ = std::fs::remove_file(&cookies);
+    if let Err(e) = &res {
+        crate::api::http::diag_log(&format!("yt-dlp signed-in failed: {e:#}"));
+    }
     Some(res)
 }
 

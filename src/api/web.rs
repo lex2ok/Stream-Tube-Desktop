@@ -143,6 +143,10 @@ pub fn write_cookies_file() -> Option<PathBuf> {
         for (k, v) in &s.cookies {
             // domain, include subdomains, path, secure, expiry, name, value
             t.push_str(&format!(".youtube.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}\n"));
+            // yt-dlp checks the Google sign-in cookies on google.com too
+            if matches!(k.as_str(), "SID" | "HSID" | "SSID" | "APISID" | "SAPISID" | "__Secure-1PSID" | "__Secure-3PSID" | "__Secure-1PAPISID" | "__Secure-3PAPISID" | "LOGIN_INFO") {
+                t.push_str(&format!(".google.com\tTRUE\t/\tTRUE\t2147483647\t{k}\t{v}\n"));
+            }
         }
         t
     };
