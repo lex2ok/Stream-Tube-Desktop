@@ -279,7 +279,7 @@ const CAPTION_ASR: &str = "text/vtt; asr";
 
 /// Serves normalized VOD captions, falling back to the original track. `subrandr` says whether
 /// mpv can render YouTube's styled srv3 captions itself (`subrandr-version` is set).
-pub(super) fn local_caption(track: &crate::api::types::CaptionTrack, subrandr: bool) -> String {
+pub(crate) fn local_caption(track: &crate::api::types::CaptionTrack, subrandr: bool) -> String {
     let url = &track.url;
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return url.to_string();
@@ -290,6 +290,28 @@ pub(super) fn local_caption(track: &crate::api::types::CaptionTrack, subrandr: b
         Some(srv3) => format!("{}/c/{id}.vtt?srv3={}", p.base(), register(p, srv3, None, PASS)),
         None => format!("{}/c/{id}.vtt", p.base()),
     }
+}
+
+/// Pre-translate a synthesized bilingual track in the background (video
+/// open / hover prefetch) so mpv's later request hits the cache and
+/// subtitles appear with playback instead of seconds after. Pulling our
+/// own local caption URL runs the exact same translation+cache path.
+pub(crate) fn prefetch_caption(track: &crate::api::types::CaptionTrack) {
+    if strip_tlang(&track.url).is_none() {
+        return;
+    }
+    let url = local_caption(track, false);
+    if !url.contains("/c/") {
+        return;
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let ok = crate::api::http::get_bytes(&url, &[]).is_ok();
+        crate::api::http::diag_log(&format!(
+            "caption prefetch done ok={ok} ms={}",
+            started.elapsed().as_millis()
+        ));
+    });
 }
 
 /// Render a caption track for mpv. Styled tracks are served as their srv3 version when mpv

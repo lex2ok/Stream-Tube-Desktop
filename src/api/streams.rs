@@ -20,7 +20,15 @@ pub fn get_streams(video_id: &str) -> Result<StreamInfo> {
     let mut info = get_streams_cached(video_id)?;
     // Applied on every return (not baked into the cache) so changing the
     // caption language in Settings takes effect without waiting out the TTL.
-    add_translated_caption_track(&mut info.captions, &crate::store::settings_snapshot().captions_lang);
+    let settings = crate::store::settings_snapshot();
+    add_translated_caption_track(&mut info.captions, &settings.captions_lang);
+    // Start translating the bilingual track now (hover/open), not when mpv
+    // asks for it after playback has already begun.
+    if settings.captions_enabled {
+        if let Some(track) = info.captions.first() {
+            crate::player::proxy::prefetch_caption(track);
+        }
+    }
     Ok(info)
 }
 
