@@ -372,16 +372,51 @@ fn translate_texts(texts: &[String], tl: &str) -> Option<Vec<String>> {
         percent_encode(tl),
         percent_encode(&joined)
     );
-    let body = crate::api::http::get_text(&url).ok()?;
-    let translated = parse_gtx_response(&body)?;
+    let body = match crate::api::http::get_text(&url) {
+        Ok(body) => body,
+        Err(err) => {
+            crate::api::http::diag_log(&format!("caption gtx fetch failed cues={}: {err:#}", texts.len()));
+            return None;
+        }
+    };
+    let Some(translated) = parse_gtx_response(&body) else {
+        crate::api::http::diag_log(&format!("caption gtx unparseable cues={} body_len={}", texts.len(), body.len()));
+        return None;
+    };
     let parts: Vec<String> = translated
         .split("@@@")
         .map(|part| part.trim().to_string())
         .collect();
-    (parts.len() == texts.len()).then_some(parts)
+    if parts.len() != texts.len() {
+        crate::api::http::diag_log(&format!(
+            "caption gtx count mismatch cues={} parts={}",
+            texts.len(),
+            parts.len()
+        ));
+        return None;
+    }
+    Some(parts)
 }
 
-/// Translate texts using LLM via Magpie gateway (OpenAI compatible)
+/// gtx with recursive split-on-failure: a batch that fails (rate limit,
+/// separator count mismatch, flaky exit) is halved and retried down to
+/// single cues, so one bad batch never blanks the whole track.
+fn translate_texts_split(texts: &[String], tl: &str) -> Option<Vec<String>> {
+    if let Some(out) = translate_texts(texts, tl) {
+        return Some(out);
+    }
+    if texts.len() <= 1 {
+        return None;
+    }
+    let mid = texts.len() / 2;
+    let mut out = translate_texts_split(&texts[..mid], tl)?;
+    out.extend(translate_texts_split(&texts[mid..], tl)?);
+    Some(out)
+}
+
+/// Translate texts using LLM via Magpie gateway (OpenAI compatible).
+/// Kept for a future fast model; too slow (12-22s+) for the caption path.
+#[allow(dead_code)]
 fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
     let settings = crate::store::settings_snapshot();
     
@@ -433,17 +468,17 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
     (parts.len() == texts.len()).then_some(parts)
 }
 
-/// Translate one batch: Google gtx first (sub-second; the configured LLM
-/// takes 12-22s even for a two-line request and blows the 30s HTTP timeout
-/// on a full batch, which left captions blank), then LLM, then the source
-/// texts unchanged (bilingual rendering collapses identical lines to one).
+/// Translate one batch via Google gtx (sub-second, split-retry on failure).
+/// The configured LLM is deliberately NOT a fallback here: it takes 12-22s
+/// even for a two-line request and blows the 30s HTTP timeout on a full
+/// batch, which blocked the first segment and left captions blank. On total
+/// gtx failure the source texts pass through (bilingual rendering collapses
+/// identical lines to one), so subtitles still appear immediately.
 fn translate_batch(texts: &[String], tl: &str) -> Vec<String> {
-    if let Some(out) = translate_texts(texts, tl).filter(|out| out.len() == texts.len()) {
+    if let Some(out) = translate_texts_split(texts, tl).filter(|out| out.len() == texts.len()) {
         return out;
     }
-    if let Some(out) = translate_texts_llm(texts, tl).filter(|out| out.len() == texts.len()) {
-        return out;
-    }
+    crate::api::http::diag_log(&format!("caption batch fell back to source cues={}", texts.len()));
     texts.to_vec()
 }
 
@@ -483,6 +518,16 @@ fn stream_translated_caption(
     url: &str,
     auto: bool,
 ) -> std::io::Result<bool> {
+    // mpv probes/reopens the same track several times; without dedup each
+    // reopen spawned its own parallel translation burst (3 streams x 8
+    // workers), which rate-limited gtx and blanked captions. Serialize
+    // translation: later callers wait, then serve the cached result.
+    static TRANSLATE_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = TRANSLATE_LOCK.lock();
+    if let Some((body, mime)) = cached_caption(key) {
+        super::captions::write_http_response(conn, &body, mime, None, false)?;
+        return Ok(true);
+    }
     let Some((source_url, tlang)) = strip_tlang(url) else { return Ok(false) };
     let source_lang = source_url
         .split(['?', '&'])
@@ -513,7 +558,7 @@ fn stream_translated_caption(
 
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
     let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = batches.len().min(8);
+    let workers = batches.len().min(4);
     let mut write_err: Option<std::io::Error> = None;
     std::thread::scope(|scope| {
         for _ in 0..workers {
