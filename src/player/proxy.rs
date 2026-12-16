@@ -486,12 +486,13 @@ fn translate_batch(texts: &[String], tl: &str) -> Vec<String> {
 /// The first batch is kept small so the opening segment can be served (and
 /// shown) while the rest is still translating.
 fn caption_batches(cues: &[super::captions::RenderedCue]) -> Vec<(usize, usize)> {
-    const FIRST_BATCH_CHARS: usize = 600;
+    const FIRST_BATCH_CHARS: usize = 240;
+    const SECOND_BATCH_CHARS: usize = 600;
     const BATCH_CHARS: usize = 1600;
     let mut batches = Vec::new();
     let mut start = 0;
     while start < cues.len() {
-        let limit = if batches.is_empty() { FIRST_BATCH_CHARS } else { BATCH_CHARS };
+        let limit = match batches.len() { 0 => FIRST_BATCH_CHARS, 1 => SECOND_BATCH_CHARS, _ => BATCH_CHARS };
         let mut end = start;
         let mut chars = 0;
         while end < cues.len() && (end == start || chars + cues[end].text.chars().count() <= limit) {
@@ -507,7 +508,7 @@ fn caption_batches(cues: &[super::captions::RenderedCue]) -> Vec<(usize, usize)>
 /// Fallback for a synthesized tlang track YouTube refuses to serve (the
 /// translated timedtext endpoint is widely 429-limited): fetch the source
 /// track instead, render it (rolling-caption fix included), and translate the
-/// clean cues in-app, bilingual (source line + translation). Batches
+/// clean cues in-app, bilingual (translation on top, source below). Batches
 /// translate in parallel and are written to the client in cue order as they
 /// land, chunked, so the opening segment reaches mpv without waiting for the
 /// whole track. The assembled body is cached for probes/reopens.
@@ -556,10 +557,20 @@ fn stream_translated_caption(
     let mut full = String::from("WEBVTT\n\n");
     write_chunk(conn, full.as_bytes())?;
 
-    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let workers = batches.len().min(4);
+    // Translate the tiny opening batch alone first (no worker contention)
+    // and stream it immediately; the rest pre-translates in parallel.
     let mut write_err: Option<std::io::Error> = None;
+    if let Some(&(start, end)) = batches.first() {
+        let texts: Vec<String> = cues[start..end].iter().map(|c| c.text.clone()).collect();
+        let translated = translate_batch(&texts, &tl);
+        let segment = super::captions::render_bilingual_cues(&cues[start..end], &translated);
+        full.push_str(&segment);
+        write_err = write_chunk(conn, segment.as_bytes()).err();
+        crate::api::http::diag_log(&format!("caption first segment cues={}", end - start));
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
+    let next = std::sync::atomic::AtomicUsize::new(1);
+    let workers = batches.len().saturating_sub(1).min(4);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let tx = tx.clone();
@@ -579,7 +590,7 @@ fn stream_translated_caption(
         drop(tx);
         // Emit segments in cue order as soon as each is ready.
         let mut pending: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
-        let mut emit = 0;
+        let mut emit = 1;
         while emit < batches.len() {
             if let Some(translated) = pending.remove(&emit) {
                 let (start, end) = batches[emit];

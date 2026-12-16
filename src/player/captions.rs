@@ -621,7 +621,7 @@ pub(super) fn parse_rendered_webvtt(rendered: &str) -> Option<Vec<RenderedCue>> 
     (!cues.is_empty()).then_some(cues)
 }
 
-/// Render cues bilingual: source line first, translation below it. A cue whose
+/// Render cues bilingual: translation first (Chinese on top), source below it. A cue whose
 /// translation is empty or identical to the source stays single-line.
 pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String]) -> String {
     let mut out = String::new();
@@ -632,11 +632,12 @@ pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String])
             continue;
         }
         let _ = writeln!(out, "{}", cue.header);
-        if !source.is_empty() {
-            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(source))));
-        }
-        if !text.is_empty() && text != source {
+        // Translation first (Chinese on top), source below.
+        if !text.is_empty() {
             let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
+        }
+        if !source.is_empty() && text != source {
+            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(source))));
         }
         out.push('\n');
     }
