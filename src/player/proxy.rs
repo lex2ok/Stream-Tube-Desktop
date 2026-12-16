@@ -695,7 +695,7 @@ fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Opt
 }
 
 /// Serve a caption track: cached or primary body as before; a tlang track
-/// YouTube refuses streams through the in-app bilingual translation fallback.
+/// YouTube refuses streams through the in-app translation fallback.
 /// Returns false when nothing could be served (caller passes through).
 fn serve_caption(
     conn: &mut TcpStream,
