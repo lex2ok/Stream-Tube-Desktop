@@ -749,7 +749,7 @@ fn split_display(text: &str, n: usize) -> Vec<String> {
 /// Render cues bilingual: Chinese on one line, English on the line below.
 /// No short-screen splitting (long lines are fine, mpv wraps). A cue whose
 /// translation failed (empty or identical to source) is skipped entirely
-/// rather than showing English alone.
+/// rather than showing English alone (first-minute fix).
 pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]) -> String {
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
