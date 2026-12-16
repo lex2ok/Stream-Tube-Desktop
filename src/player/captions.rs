@@ -687,9 +687,69 @@ pub(super) fn merge_sentence_cues(cues: Vec<RenderedCue>) -> Vec<RenderedCue> {
     out
 }
 
+fn sentence_count(text: &str) -> usize {
+    let chars: Vec<char> = text.chars().collect();
+    let mut n = 0;
+    for (i, c) in chars.iter().enumerate() {
+        if matches!(c, '.' | '?' | '!' | '…' | '。' | '？' | '！')
+            && chars.get(i + 1).is_none_or(|next| next.is_whitespace() || matches!(next, '"' | '\'' | ')' | ']' | '”' | '’'))
+        {
+            n += 1;
+        }
+    }
+    n.max(1)
+}
+
+/// Split text into `n` display chunks, snapping cuts to sentence/clause
+/// punctuation or spaces nearest the proportional target.
+fn split_display(text: &str, n: usize) -> Vec<String> {
+    let chars: Vec<char> = text.chars().collect();
+    if n <= 1 || chars.len() <= n {
+        return vec![text.to_string()];
+    }
+    let mut cuts = Vec::new();
+    for k in 1..n {
+        let target = chars.len() * k / n;
+        let lo = cuts.last().copied().unwrap_or(0) + 1;
+        let hi = chars.len().saturating_sub(n - k);
+        let mut best = target.clamp(lo, hi.max(lo));
+        let mut best_score = i64::MAX;
+        for i in lo..=hi.max(lo) {
+            // Prefer cutting right after punctuation, then at a space.
+            let prev = chars[i - 1];
+            let penalty = if matches!(prev, '.' | '?' | '!' | '…' | '。' | '？' | '！') {
+                0
+            } else if matches!(prev, ',' | ';' | ':' | '，' | '；' | '：' | '、') {
+                4
+            } else if prev.is_whitespace() {
+                8
+            } else {
+                continue;
+            };
+            let score = (i as i64 - target as i64).abs() * 2 + penalty;
+            if score < best_score {
+                best_score = score;
+                best = i;
+            }
+        }
+        cuts.push(best);
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    for cut in cuts.into_iter().chain([chars.len()]) {
+        let chunk: String = chars[start..cut].iter().collect();
+        chunks.push(chunk.trim().to_string());
+        start = cut;
+    }
+    chunks
+}
+
 /// Render cues bilingual: translation first (Chinese on top), source below it. A cue whose
-/// translation is empty or identical to the source stays single-line.
+/// translation is empty or identical to the source stays single-line. Translation happens on
+/// whole merged sentences, but display splits long cues into short screens: at most two
+/// sentences and about two wrapped lines per language, cue time divided evenly.
 pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String]) -> String {
+    const MAX_SCREEN_CHARS: usize = 72; // two wrapped lines at MAX_LINE_LEN=40
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
         let source = cue.text.trim();
@@ -697,15 +757,43 @@ pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String])
         if source.is_empty() && text.is_empty() {
             continue;
         }
-        let _ = writeln!(out, "{}", cue.header);
-        // Translation first (Chinese on top), source below.
-        if !text.is_empty() {
-            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
+        let bilingual = !source.is_empty() && !text.is_empty() && text != source;
+        let screens = [
+            text.chars().count().div_ceil(MAX_SCREEN_CHARS),
+            if bilingual { source.chars().count().div_ceil(MAX_SCREEN_CHARS) } else { 1 },
+            sentence_count(text).div_ceil(2),
+            if bilingual { sentence_count(source).div_ceil(2) } else { 1 },
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(1);
+        let Some((start, end)) = cue_times(&cue.header).filter(|_| screens > 1) else {
+            let _ = writeln!(out, "{}", cue.header);
+            if !text.is_empty() {
+                let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
+            }
+            if bilingual || text.is_empty() {
+                if !source.is_empty() {
+                    let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(source))));
+                }
+            }
+            out.push('\n');
+            continue;
+        };
+        let zh_chunks = split_display(text, screens);
+        let en_chunks = if bilingual { split_display(source, screens) } else { vec![String::new()] };
+        for i in 0..screens {
+            let s = start + (end - start) * i as u64 / screens as u64;
+            let e = start + (end - start) * (i as u64 + 1) / screens as u64;
+            let _ = writeln!(out, "{} --> {}", format_timestamp(s), format_timestamp(e.max(s + 1)));
+            if let Some(chunk) = zh_chunks.get(i).filter(|c| !c.is_empty()) {
+                let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(chunk))));
+            }
+            if let Some(chunk) = en_chunks.get(i).filter(|c| !c.is_empty()) {
+                let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(chunk))));
+            }
+            out.push('\n');
         }
-        if !source.is_empty() && text != source {
-            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(source))));
-        }
-        out.push('\n');
     }
     out
 }
@@ -880,6 +968,25 @@ mod tests {
 00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\nHello &amp; welcome\n\n\
 00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\nSecond line wrapped here\n\n"
         );
+    }
+
+    #[test]
+    fn bilingual_display_splits_long_cues_into_short_screens() {
+        let cues = vec![RenderedCue {
+            header: "00:00:00.000 --> 00:00:09.000".into(),
+            text: "Is this device the future of AI? What you're looking at here is the Meta Muse Charm. I got my hands on it a few days ago and I have been using it non-stop.".into(),
+        }];
+        let out = super::render_bilingual_cues(&cues, &["这个设备是人工智能的未来吗？您在这里看到的是 Meta Muse 吊饰。几天前我拿到了它，并且一直在不停地使用它。".into()]);
+        // Three sentences / long English -> at least two screens, time divided.
+        assert!(out.matches("-->").count() >= 2, "{out}");
+        assert!(out.contains("00:00:00.000 -->"), "{out}");
+        // No screen exceeds two lines per language (4 lines total + header).
+        for block in out.split("\n\n").filter(|b| b.contains("-->")) {
+            assert!(block.lines().count() <= 5, "{block}");
+        }
+        // Chinese stays above English on the first screen.
+        let first = out.split("\n\n").next().unwrap();
+        assert!(first.find("这个设备").unwrap() < first.find("Is this").unwrap(), "{first}");
     }
 
     #[test]
