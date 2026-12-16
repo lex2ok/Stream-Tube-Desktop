@@ -377,23 +377,61 @@ fn settings_file() -> PathBuf {
 /// takes the settings with it, and a field that no longer parses (a type changed
 /// between versions) only resets that one field instead of all of them.
 fn load_settings() -> Settings {
-    let from_file = std::fs::read_to_string(settings_file())
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+    let file_text = std::fs::read_to_string(settings_file()).ok();
+    let from_file = file_text
+        .as_deref()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
         .filter(|v| v.is_object());
-    let raw = from_file.or_else(|| {
-        load_setting_json::<serde_json::Value>("settings").map(|v| match v {
-            serde_json::Value::String(t) => serde_json::from_str(&t).unwrap_or(serde_json::Value::Null),
-            v => v,
-        })
+    let from_db = load_setting_json::<serde_json::Value>("settings").map(|v| match v {
+        serde_json::Value::String(t) => serde_json::from_str(&t).unwrap_or(serde_json::Value::Null),
+        v => v,
     });
+    // Merge the database mirror under the file, field by field: a field only
+    // present (or only non-empty) in one copy survives instead of the whole
+    // copy winning. This keeps externally restored translate_*/ytdlp values
+    // from being dropped when the other copy predates them.
+    let raw = match (from_db, from_file.clone()) {
+        (Some(serde_json::Value::Object(mut db)), Some(serde_json::Value::Object(file))) => {
+            for (k, v) in file {
+                let empty = v.as_str().is_some_and(|t| t.is_empty());
+                if !empty || !db.contains_key(&k) {
+                    db.insert(k, v);
+                }
+            }
+            Some(serde_json::Value::Object(db))
+        }
+        (db, file) => file.or(db),
+    };
     let Some(raw) = raw else { return Settings::default() };
     let s = settings_from_value(raw);
-    // the file is the copy that survives; write it the first time
-    if !settings_file().exists() {
+    // Repair a missing or unparseable file right away, so a later save does
+    // not silently overwrite externally written values with stale in-memory
+    // ones loaded from the database mirror.
+    if from_file.is_none() {
         let _ = write_settings_file(&s);
     }
     s
+}
+
+/// Fills empty translate_*/ytdlp fields from the settings file on disk, so a
+/// save from stale in-memory settings cannot clobber values restored into
+/// the file externally while the app was running or before it started.
+fn preserve_disk_settings(s: &mut Settings) {
+    let Ok(text) = std::fs::read_to_string(settings_file()) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
+    if s.translate_api_url.is_empty() {
+        s.translate_api_url = get("translate_api_url");
+    }
+    if s.translate_api_key.is_empty() {
+        s.translate_api_key = get("translate_api_key");
+    }
+    if s.translate_model.is_empty() {
+        s.translate_model = get("translate_model");
+    }
+    if s.ytdlp_path.is_empty() {
+        s.ytdlp_path = get("ytdlp_path");
+    }
 }
 
 /// Builds settings from stored JSON, keeping every field that parses.
@@ -474,6 +512,7 @@ pub fn update_settings(f: impl FnOnce(&mut Settings)) {
     let _w = WRITE.lock();
     let mut s = (*settings_snapshot()).clone();
     f(&mut s);
+    preserve_disk_settings(&mut s);
     let _ = write_settings_file(&s);
     let _ = save_setting_json("settings", &s);
     let mut current = settings_lock().write();
@@ -1723,6 +1762,26 @@ pub fn set_rating(video_id: &str, r: i8) {
 
 #[cfg(test)]
 mod settings_tests {
+    #[test]
+    fn captions_and_translate_settings_round_trip() {
+        let s = settings_from_value(serde_json::json!({
+            "captions_enabled": true,
+            "captions_lang": "zh",
+            "translate_api_url": "http://example.invalid/v1",
+            "translate_api_key": "testtoken",
+            "translate_model": "some/model",
+            "ytdlp_path": "C:\\tools\\yt-dlp.exe"
+        }));
+        assert!(s.captions_enabled);
+        assert_eq!(s.captions_lang, "zh");
+        assert_eq!(s.translate_model, "some/model");
+        assert!(!s.translate_api_key.is_empty());
+        assert!(s.ytdlp_path.ends_with("yt-dlp.exe"));
+        let restored = settings_from_value(serde_json::to_value(s).unwrap());
+        assert!(restored.captions_enabled);
+        assert_eq!(restored.translate_model, "some/model");
+    }
+
     #[test]
     fn hide_home_feed_is_opt_in() {
         assert!(!settings_from_value(serde_json::json!({})).hide_home_feed);
