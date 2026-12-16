@@ -486,8 +486,8 @@ fn translate_batch(texts: &[String], tl: &str) -> Vec<String> {
 /// The first batch is kept small so the opening segment can be served (and
 /// shown) while the rest is still translating.
 fn caption_batches(cues: &[super::captions::RenderedCue]) -> Vec<(usize, usize)> {
-    const FIRST_BATCH_CHARS: usize = 240;
-    const SECOND_BATCH_CHARS: usize = 600;
+    const FIRST_BATCH_CHARS: usize = 1; // first sentence only: fastest first paint
+    const SECOND_BATCH_CHARS: usize = 240;
     const BATCH_CHARS: usize = 1600;
     let mut batches = Vec::new();
     let mut start = 0;
@@ -529,6 +529,7 @@ fn stream_translated_caption(
         super::captions::write_http_response(conn, &body, mime, None, false)?;
         return Ok(true);
     }
+    let started = std::time::Instant::now();
     let Some((source_url, tlang)) = strip_tlang(url) else { return Ok(false) };
     let source_lang = source_url
         .split(['?', '&'])
@@ -550,7 +551,7 @@ fn stream_translated_caption(
         crate::api::http::diag_log("caption fallback: cue parse failed");
         return Ok(false);
     };
-    crate::api::http::diag_log(&format!("caption fallback cues={}", cues.len()));
+    crate::api::http::diag_log(&format!("caption fallback cues={} source_ms={}", cues.len(), started.elapsed().as_millis()));
     let tl = google_tl(&tlang).to_string();
     let batches = caption_batches(&cues);
 
@@ -567,7 +568,7 @@ fn stream_translated_caption(
         let segment = super::captions::render_bilingual_cues(&cues[start..end], &translated);
         full.push_str(&segment);
         write_err = write_chunk(conn, segment.as_bytes()).err();
-        crate::api::http::diag_log(&format!("caption first segment cues={}", end - start));
+        crate::api::http::diag_log(&format!("caption first segment cues={} first_ms={}", end - start, started.elapsed().as_millis()));
     }
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
     let next = std::sync::atomic::AtomicUsize::new(1);
@@ -696,6 +697,15 @@ fn serve_caption(
     range: Option<(u64, Option<u64>)>,
     head: bool,
 ) -> std::io::Result<bool> {
+    // Synthesized tlang tracks are 429-limited and single-language anyway;
+    // bilingual display needs the source+gtx path, so skip the doomed
+    // primary fetch (seconds of latency) and stream directly.
+    if strip_tlang(url).is_some() {
+        if head {
+            return Ok(false);
+        }
+        return stream_translated_caption(conn, key, url, auto);
+    }
     if let Some((body, mime)) = caption_body(key, url, auto, srv3_url) {
         super::captions::write_http_response(conn, &body, mime, range, head)?;
         return Ok(true);
