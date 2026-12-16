@@ -380,6 +380,8 @@ fn load_settings() -> Settings {
     let file_text = std::fs::read_to_string(settings_file()).ok();
     let from_file = file_text
         .as_deref()
+        // tolerate a UTF-8 BOM (e.g. PowerShell Set-Content -Encoding UTF8)
+        .map(|t| t.trim_start_matches('\u{feff}'))
         .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
         .filter(|v| v.is_object());
     let from_db = load_setting_json::<serde_json::Value>("settings").map(|v| match v {
@@ -418,7 +420,7 @@ fn load_settings() -> Settings {
 /// the file externally while the app was running or before it started.
 fn preserve_disk_settings(s: &mut Settings) {
     let Ok(text) = std::fs::read_to_string(settings_file()) else { return };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else { return };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(text.trim_start_matches('\u{feff}')) else { return };
     let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or_default().to_string();
     if s.translate_api_url.is_empty() {
         s.translate_api_url = get("translate_api_url");
