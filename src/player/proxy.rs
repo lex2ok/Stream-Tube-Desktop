@@ -545,7 +545,8 @@ fn stream_translated_caption(
         crate::api::http::diag_log("caption fallback: source track fetch/render failed");
         return Ok(false);
     };
-    let Some(cues) = super::captions::parse_rendered_webvtt(&rendered) else {
+    let Some(cues) = super::captions::parse_rendered_webvtt(&rendered)
+        .map(super::captions::merge_sentence_cues) else {
         crate::api::http::diag_log("caption fallback: cue parse failed");
         return Ok(false);
     };

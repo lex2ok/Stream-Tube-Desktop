@@ -621,6 +621,72 @@ pub(super) fn parse_rendered_webvtt(rendered: &str) -> Option<Vec<RenderedCue>> 
     (!cues.is_empty()).then_some(cues)
 }
 
+
+fn cue_times(header: &str) -> Option<(u64, u64)> {
+    let (a, b) = header.split_once("-->")?;
+    let parse = |t: &str| -> Option<u64> {
+        let t = t.trim().split_whitespace().next()?;
+        let (hms, ms) = t.split_once('.')?;
+        let mut parts = hms.split(':').map(|x| x.parse::<u64>().ok());
+        let (h, m, sec) = (parts.next()??, parts.next()??, parts.next()??);
+        Some(((h * 60 + m) * 60 + sec) * 1000 + ms.parse::<u64>().ok()?)
+    };
+    Some((parse(a)?, parse(b)?))
+}
+
+/// Merge adjacent ASR fragment cues into whole sentences before translation,
+/// so neither the translation nor the display splits mid-thought. A sentence
+/// ends at terminal punctuation; long unpunctuated runs break at a length /
+/// duration cap, and a long silence gap always breaks. The merged cue spans
+/// first-start to last-end.
+pub(super) fn merge_sentence_cues(cues: Vec<RenderedCue>) -> Vec<RenderedCue> {
+    const MAX_CHARS: usize = 160;
+    const MAX_MS: u64 = 12_000;
+    const GAP_MS: u64 = 2_500;
+    let mut out: Vec<RenderedCue> = Vec::new();
+    let mut cur: Option<(u64, u64, String)> = None; // start, end, text
+    let flush = |cur: &mut Option<(u64, u64, String)>, out: &mut Vec<RenderedCue>| {
+        if let Some((start, end, text)) = cur.take() {
+            out.push(RenderedCue {
+                header: format!("{} --> {}", format_timestamp(start), format_timestamp(end)),
+                text,
+            });
+        }
+    };
+    for cue in cues {
+        let text = cue.text.trim().to_string();
+        if text.is_empty() { continue; }
+        let Some((start, end)) = cue_times(&cue.header) else {
+            flush(&mut cur, &mut out);
+            out.push(RenderedCue { header: cue.header, text });
+            continue;
+        };
+        if let Some((cstart, cend, ctext)) = &cur {
+            if start.saturating_sub(*cend) > GAP_MS
+                || end.saturating_sub(*cstart) > MAX_MS
+                || ctext.chars().count() + 1 + text.chars().count() > MAX_CHARS
+            {
+                flush(&mut cur, &mut out);
+            }
+        }
+        match &mut cur {
+            Some((_, cend, ctext)) => {
+                *cend = end;
+                ctext.push(' ');
+                ctext.push_str(&text);
+            }
+            None => cur = Some((start, end, text)),
+        }
+        let done = cur.as_ref().is_some_and(|(_, _, t)| {
+            t.trim_end_matches(['"', '\'', ')', ']', '”', '’'])
+                .ends_with(['.', '?', '!', '…', '。', '？', '！'])
+        });
+        if done { flush(&mut cur, &mut out); }
+    }
+    flush(&mut cur, &mut out);
+    out
+}
+
 /// Render cues bilingual: translation first (Chinese on top), source below it. A cue whose
 /// translation is empty or identical to the source stays single-line.
 pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String]) -> String {
@@ -708,7 +774,7 @@ pub(super) fn write_http_response(
 
 #[cfg(test)]
 mod tests {
-    use super::render_webvtt;
+    use super::{merge_sentence_cues, render_webvtt, RenderedCue};
 
     // Shape of YouTube's styled lyrics VTT (e.g. vcw5THyM7Jo): duplicated cues, karaoke
     // color steps that repeat the line, zero-width spaces, and two-line cues.
@@ -718,6 +784,21 @@ mod tests {
 00:00:07.391 --> 00:00:07.858 line:64%\n<c.colorA0AAB4>\u{200b}\u{200b}</c><c.color847BAF>\u{200b} \u{200b}Hey, </c><c.colorC7BE3D>listen\u{200b} \u{200b}</c><c.colorA0AAB4>\u{200b}</c>\n\n\
 00:00:07.391 --> 00:00:07.858 line:64%\n<c.colorA0AAB4>\u{200b}\u{200b}</c><c.color847BAF>\u{200b} \u{200b}Hey, </c><c.colorC7BE3D>listen\u{200b} \u{200b}</c><c.colorA0AAB4>\u{200b}</c>\n\n\
 00:00:08.000 --> 00:00:09.000 position:50%\n<c.colorFEFEFE><i>\u{200b} \u{200b}kiete shimaitai\u{200b} \u{200b}</i></c>\u{200b}\n\u{200b}<c.colorEE509C><i>\u{200b} \u{200b}Mix&amp;Mastering\u{200b} \u{200b}</i></c>\n\n";
+
+    #[test]
+    fn fragments_merge_into_sentences() {
+        let cue = |h: &str, t: &str| RenderedCue { header: h.into(), text: t.into() };
+        let out = merge_sentence_cues(vec![
+            cue("00:00:01.000 --> 00:00:02.000", "this is"),
+            cue("00:00:02.000 --> 00:00:03.500", "a whole sentence."),
+            cue("00:00:03.500 --> 00:00:05.000", "next one starts"),
+            cue("00:00:09.000 --> 00:00:10.000", "after a gap"),
+        ]);
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].text, "this is a whole sentence.");
+        assert_eq!(out[0].header, "00:00:01.000 --> 00:00:03.500");
+        assert_eq!(out[1].text, "next one starts");
+    }
 
     #[test]
     fn styled_lyrics_survive_duplicates_and_color_steps() {
