@@ -66,12 +66,28 @@ fn add_translated_caption_track(captions: &mut Vec<CaptionTrack>, target: &str) 
     if captions.iter().any(|c| base(&c.lang) == target_base) {
         return;
     }
-    // Prefer the original-language ASR track as the translation source, then
-    // any ASR track, then a manual track.
-    let source = captions
-        .iter()
-        .find(|c| c.auto && c.lang.ends_with("-orig") && base(&c.lang) != target_base)
-        .or_else(|| captions.iter().find(|c| c.auto && base(&c.lang) != target_base))
+    // Source-track choice decides the bilingual "original" line, so it must
+    // be the video's actual speech track, not whichever auto-translated
+    // track happens to sort first (a Bengali auto track once became the
+    // "original" line under Chinese). Prefer English ASR/manual tracks,
+    // then the original-language ASR track, then any ASR, then manual.
+    // Tracks whose URL already carries tlang= are themselves translations
+    // and are only used when nothing else exists.
+    let is_translation = |c: &CaptionTrack| {
+        c.url.split(['?', '&']).any(|p| p.starts_with("tlang="))
+    };
+    let pick = |pred: &dyn Fn(&CaptionTrack) -> bool| {
+        captions
+            .iter()
+            .find(|c| base(&c.lang) != target_base && !is_translation(c) && pred(c))
+    };
+    let source = pick(&|c| c.auto && c.lang.eq_ignore_ascii_case("en-orig"))
+        .or_else(|| pick(&|c| c.auto && base(&c.lang) == "en"))
+        .or_else(|| pick(&|c| !c.auto && base(&c.lang) == "en"))
+        .or_else(|| pick(&|c| c.auto && c.lang.ends_with("-orig")))
+        .or_else(|| pick(&|c| c.auto))
+        .or_else(|| pick(&|_| true))
+        // last resort: even a translated track beats no subtitles
         .or_else(|| captions.iter().find(|c| base(&c.lang) != target_base));
     let Some(source) = source else { return };
     let tlang = tlang_code(target);
@@ -1749,6 +1765,29 @@ mod tests {
         let t = captions.last().unwrap();
         assert!(t.url.contains("lang=en-orig"), "{}", t.url);
         assert!(t.url.ends_with("&tlang=zh-Hant"), "{}", t.url);
+    }
+
+    #[test]
+    fn translated_track_source_prefers_english_over_other_auto_tracks() {
+        // Bengali auto track sorts before English; bilingual original line
+        // must still be English, not Bengali.
+        let mut captions = vec![track("bn", true), track("en", true), track("ja", true)];
+        add_translated_caption_track(&mut captions, "zh");
+        let t = captions.last().unwrap();
+        assert!(t.url.contains("lang=en&"), "{}", t.url);
+        // en-orig beats a plain en auto track and other -orig tracks
+        let mut captions = vec![track("bn", true), track("ja-orig", true), track("en-orig", true)];
+        add_translated_caption_track(&mut captions, "zh");
+        let t = captions.last().unwrap();
+        assert!(t.url.contains("lang=en-orig"), "{}", t.url);
+        // a track already carrying tlang= is a translation, not a source:
+        // the real original ASR wins over an English translated track
+        let mut bn_translated = track("bn", true);
+        bn_translated.url = "https://www.youtube.com/api/timedtext?v=x&lang=bn&fmt=vtt&tlang=bn".into();
+        let mut captions = vec![bn_translated, track("ja-orig", true)];
+        add_translated_caption_track(&mut captions, "zh");
+        let t = captions.last().unwrap();
+        assert!(t.url.contains("lang=ja-orig"), "{}", t.url);
     }
 
     #[test]

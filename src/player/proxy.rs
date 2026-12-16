@@ -484,7 +484,13 @@ fn stream_translated_caption(
     auto: bool,
 ) -> std::io::Result<bool> {
     let Some((source_url, tlang)) = strip_tlang(url) else { return Ok(false) };
-    crate::api::http::diag_log(&format!("caption fallback start tlang={tlang}"));
+    let source_lang = source_url
+        .split(['?', '&'])
+        .find_map(|p| p.strip_prefix("lang="))
+        .unwrap_or("?");
+    crate::api::http::diag_log(&format!(
+        "caption fallback start tlang={tlang} source_lang={source_lang}"
+    ));
     let Some(rendered) = crate::api::http::get_bytes(&source_url, &[]).ok()
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
         .and_then(|text| super::captions::render_webvtt(&text, auto))
