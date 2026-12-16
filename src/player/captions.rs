@@ -587,12 +587,15 @@ pub(super) fn render_webvtt(raw: &str, auto: bool) -> Option<String> {
 /// fails or returns a mismatched count keeps its original text. Returns `None`
 /// when the input is not rendered WebVTT or every batch failed, so the caller
 /// can fall back to the untranslated track.
-pub(super) fn translate_rendered_webvtt(
-    rendered: &str,
-    translate: &mut dyn FnMut(&[String]) -> Option<Vec<String>>,
-) -> Option<String> {
-    const MAX_BATCH_CHARS: usize = 1200;
-    let mut cues: Vec<(&str, String)> = Vec::new();
+/// One cue of an already-rendered WebVTT track: timing header + clean text.
+pub(super) struct RenderedCue {
+    pub header: String,
+    pub text: String,
+}
+
+/// Parse the output of `render_webvtt` back into cues for translation.
+pub(super) fn parse_rendered_webvtt(rendered: &str) -> Option<Vec<RenderedCue>> {
+    let mut cues = Vec::new();
     for block in rendered.split("\n\n") {
         let block = block.trim_matches('\n');
         if block.is_empty() || block == "WEBVTT" {
@@ -613,22 +616,50 @@ pub(super) fn translate_rendered_webvtt(
             .filter(|line| !line.is_empty())
             .collect::<Vec<_>>()
             .join(" ");
-        cues.push((header, text));
+        cues.push(RenderedCue { header: header.to_string(), text });
     }
-    if cues.is_empty() {
-        return None;
+    (!cues.is_empty()).then_some(cues)
+}
+
+/// Render cues bilingual: source line first, translation below it. A cue whose
+/// translation is empty or identical to the source stays single-line.
+pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String]) -> String {
+    let mut out = String::new();
+    for (cue, text) in cues.iter().zip(translated) {
+        let source = cue.text.trim();
+        let text = text.trim();
+        if source.is_empty() && text.is_empty() {
+            continue;
+        }
+        let _ = writeln!(out, "{}", cue.header);
+        if !source.is_empty() {
+            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(source))));
+        }
+        if !text.is_empty() && text != source {
+            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
+        }
+        out.push('\n');
     }
+    out
+}
+
+pub(super) fn translate_rendered_webvtt(
+    rendered: &str,
+    translate: &mut dyn FnMut(&[String]) -> Option<Vec<String>>,
+) -> Option<String> {
+    const MAX_BATCH_CHARS: usize = 1200;
+    let cues = parse_rendered_webvtt(rendered)?;
     let mut translated: Vec<String> = Vec::with_capacity(cues.len());
     let mut any = false;
     let mut start = 0;
     while start < cues.len() {
         let mut end = start;
         let mut chars = 0;
-        while end < cues.len() && (end == start || chars + cues[end].1.chars().count() <= MAX_BATCH_CHARS) {
-            chars += cues[end].1.chars().count();
+        while end < cues.len() && (end == start || chars + cues[end].text.chars().count() <= MAX_BATCH_CHARS) {
+            chars += cues[end].text.chars().count();
             end += 1;
         }
-        let batch: Vec<String> = cues[start..end].iter().map(|(_, text)| text.clone()).collect();
+        let batch: Vec<String> = cues[start..end].iter().map(|cue| cue.text.clone()).collect();
         match translate(&batch).filter(|out| out.len() == batch.len()) {
             Some(out) => {
                 any = true;
@@ -642,15 +673,9 @@ pub(super) fn translate_rendered_webvtt(
         return None;
     }
     let mut out = String::from("WEBVTT\n\n");
-    for ((header, _), text) in cues.iter().zip(&translated) {
-        if text.trim().is_empty() {
-            continue;
-        }
-        let text = wrap_points(&wrap_lines(text.trim()));
-        writeln!(out, "{header}\n{}\n", escape_payload(&text)).ok()?;
-        if out.len() > MAX_OUTPUT_BYTES {
-            return None;
-        }
+    out.push_str(&render_bilingual_cues(&cues, &translated));
+    if out.len() > MAX_OUTPUT_BYTES {
+        return None;
     }
     Some(out)
 }
@@ -770,8 +795,8 @@ mod tests {
         assert_eq!(
             out,
             "WEBVTT\n\n\
-00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\n\n\
-00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\n\n"
+00:00:00.000 --> 00:00:01.000\nHello &amp; welcome\n译:Hello &amp; welcome\n\n\
+00:00:01.000 --> 00:00:02.500\nSecond line wrapped here\n译:Second line wrapped here\n\n"
         );
     }
 

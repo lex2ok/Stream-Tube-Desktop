@@ -411,7 +411,7 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
                 "content": format!("Translate these text captions to {}: {}", tl, joined)
             }
         ],
-        "max_tokens": 4000,
+        "max_tokens": 8000,
         "temperature": 0.3
     });
     
@@ -433,49 +433,158 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
     (parts.len() == texts.len()).then_some(parts)
 }
 
+/// Translate one batch: LLM first, then Google gtx, then the source texts
+/// unchanged (bilingual rendering collapses identical lines to one).
+fn translate_batch(texts: &[String], tl: &str) -> Vec<String> {
+    if let Some(out) = translate_texts_llm(texts, tl).filter(|out| out.len() == texts.len()) {
+        return out;
+    }
+    if let Some(out) = translate_texts(texts, tl).filter(|out| out.len() == texts.len()) {
+        return out;
+    }
+    texts.to_vec()
+}
+
+/// Split cue indices into translation batches of bounded total characters.
+/// The first batch is kept small so the opening segment can be served (and
+/// shown) while the rest is still translating.
+fn caption_batches(cues: &[super::captions::RenderedCue]) -> Vec<(usize, usize)> {
+    const FIRST_BATCH_CHARS: usize = 600;
+    const BATCH_CHARS: usize = 1600;
+    let mut batches = Vec::new();
+    let mut start = 0;
+    while start < cues.len() {
+        let limit = if batches.is_empty() { FIRST_BATCH_CHARS } else { BATCH_CHARS };
+        let mut end = start;
+        let mut chars = 0;
+        while end < cues.len() && (end == start || chars + cues[end].text.chars().count() <= limit) {
+            chars += cues[end].text.chars().count();
+            end += 1;
+        }
+        batches.push((start, end));
+        start = end;
+    }
+    batches
+}
+
 /// Fallback for a synthesized tlang track YouTube refuses to serve (the
 /// translated timedtext endpoint is widely 429-limited): fetch the source
 /// track instead, render it (rolling-caption fix included), and translate the
-/// clean cues in-app. Translation failure still yields the source-language
-/// captions rather than none.
-fn translated_caption_fallback(url: &str, auto: bool) -> Option<String> {
-    let (source_url, tlang) = strip_tlang(url)?;
-    let raw = crate::api::http::get_bytes(&source_url, &[]).ok()?;
-    let text = std::str::from_utf8(&raw).ok()?;
-    let rendered = super::captions::render_webvtt(text, auto)?;
-    if !rendered.contains("-->") {
-        return None;
-    }
+/// clean cues in-app, bilingual (source line + translation). Batches
+/// translate in parallel and are written to the client in cue order as they
+/// land, chunked, so the opening segment reaches mpv without waiting for the
+/// whole track. The assembled body is cached for probes/reopens.
+/// Returns false when the fallback could not produce captions at all.
+fn stream_translated_caption(
+    conn: &mut TcpStream,
+    key: &str,
+    url: &str,
+    auto: bool,
+) -> std::io::Result<bool> {
+    let Some((source_url, tlang)) = strip_tlang(url) else { return Ok(false) };
+    let Some(rendered) = crate::api::http::get_bytes(&source_url, &[]).ok()
+        .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
+        .and_then(|text| super::captions::render_webvtt(&text, auto))
+        .filter(|text| text.contains("-->"))
+    else { return Ok(false) };
+    let Some(cues) = super::captions::parse_rendered_webvtt(&rendered) else { return Ok(false) };
     let tl = google_tl(&tlang).to_string();
-    
-    Some(
-        super::captions::translate_rendered_webvtt(&rendered, &mut |texts| {
-            // Try LLM translation first, then Google gtx, then fallback to English
-            if let Some(llm_translated) = translate_texts_llm(texts, &tl) {
-                return Some(llm_translated);
+    let batches = caption_batches(&cues);
+
+    conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    let mut full = String::from("WEBVTT\n\n");
+    write_chunk(conn, full.as_bytes())?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let workers = batches.len().min(8);
+    let mut write_err: Option<std::io::Error> = None;
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let next = &next;
+            let batches = &batches;
+            let cues = &cues;
+            let tl = &tl;
+            scope.spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(&(start, end)) = batches.get(i) else { break };
+                let texts: Vec<String> = cues[start..end].iter().map(|c| c.text.clone()).collect();
+                if tx.send((i, translate_batch(&texts, tl))).is_err() {
+                    break;
+                }
+            });
+        }
+        drop(tx);
+        // Emit segments in cue order as soon as each is ready.
+        let mut pending: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
+        let mut emit = 0;
+        while emit < batches.len() {
+            if let Some(translated) = pending.remove(&emit) {
+                let (start, end) = batches[emit];
+                let segment = super::captions::render_bilingual_cues(&cues[start..end], &translated);
+                full.push_str(&segment);
+                if write_err.is_none() {
+                    write_err = write_chunk(conn, segment.as_bytes()).err();
+                }
+                emit += 1;
+            } else {
+                match rx.recv() {
+                    Ok((i, translated)) => { pending.insert(i, translated); }
+                    Err(_) => break,
+                }
             }
-            if let Some(gtx_translated) = translate_texts(texts, &tl) {
-                return Some(gtx_translated);
-            }
-            // If both fail, return English (fallback to source language)
-            translate_texts(texts, "en")
-                .or_else(|| {
-                    // If English translation also fails, return original texts
-                    Some(texts.to_vec())
-                })
-        })
-        .unwrap_or(rendered),
-    )
+        }
+    });
+    if write_err.is_none() {
+        write_chunk(conn, b"")?;
+    }
+    cache_caption(key, (full.into_bytes().into(), "text/vtt"));
+    match write_err {
+        Some(err) => Err(err),
+        None => Ok(true),
+    }
+}
+
+fn write_chunk(conn: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {
+    write!(conn, "{:x}\r\n", bytes.len())?;
+    conn.write_all(bytes)?;
+    conn.write_all(b"\r\n")?;
+    conn.flush()
 }
 
 type CaptionBody = (Arc<[u8]>, &'static str);
 
+fn caption_cache() -> &'static Mutex<VecDeque<(String, CaptionBody)>> {
+    static CACHE: OnceLock<Mutex<VecDeque<(String, CaptionBody)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::new()))
+}
+
+fn cached_caption(key: &str) -> Option<CaptionBody> {
+    caption_cache().lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone())
+}
+
+fn cache_caption(key: &str, body: CaptionBody) {
+    const MAX_CACHE: usize = 32 * 1024 * 1024;
+    if body.0.len() > MAX_CACHE {
+        return;
+    }
+    let mut cache = caption_cache().lock();
+    if cache.iter().any(|(k, _)| k == key) {
+        return;
+    }
+    let mut size = cache.iter().map(|(_, (b, _))| b.len()).sum::<usize>() + body.0.len();
+    while cache.len() >= 16 || size > MAX_CACHE {
+        let Some((_, (old, _))) = cache.pop_front() else { break };
+        size -= old.len();
+    }
+    cache.push_back((key.to_string(), body));
+}
+
 // mpv can probe and reopen the same caption track; keep its ranges consistent. `key` is the
 // caption path, which names the track and its srv3 variant.
 fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Option<CaptionBody> {
-    static CACHE: Mutex<VecDeque<(String, CaptionBody)>> = Mutex::new(VecDeque::new());
-    const MAX_CACHE: usize = 32 * 1024 * 1024;
-    if let Some(body) = CACHE.lock().iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
+    if let Some(body) = cached_caption(key) {
         return Some(body);
     }
     let primary = crate::api::http::get_bytes(url, &[]).ok().and_then(|raw| {
@@ -487,30 +596,43 @@ fn caption_body(key: &str, url: &str, auto: bool, srv3_url: Option<&str>) -> Opt
             .or_else(|| {
                 // Unrenderable body (e.g. an HTML refusal page): only a real
                 // track keeps the old pass-it-to-mpv behavior; a tlang track
-                // goes through the in-app translation fallback below.
+                // goes through the in-app translation fallback.
                 strip_tlang(url).is_none().then_some((raw, "text/vtt", true))
             })
     });
-    let (bytes, mime, cache) = match primary {
-        Some(body) => body,
-        None => (translated_caption_fallback(url, auto)?.into_bytes(), "text/vtt", true),
-    };
+    let (bytes, mime, cache) = primary?;
     let body: CaptionBody = (bytes.into(), mime);
-    if cache && body.0.len() <= MAX_CACHE {
-        let mut cache = CACHE.lock();
-        // Another probe may have cached the track during the fetch.
-        if let Some(old) = cache.iter().find(|(k, _)| k == key).map(|(_, body)| body.clone()) {
+    if cache {
+        cache_caption(key, body.clone());
+        if let Some(old) = cached_caption(key) {
             return Some(old);
         }
-        let mut size = cache.iter().map(|(_, (b, _))| b.len()).sum::<usize>() + body.0.len();
-        while cache.len() >= 16 || size > MAX_CACHE {
-            let Some((_, (old, _))) = cache.pop_front() else { break };
-            size -= old.len();
-        }
-        cache.push_back((key.to_string(), body.clone()));
     }
     Some(body)
 }
+
+/// Serve a caption track: cached or primary body as before; a tlang track
+/// YouTube refuses streams through the in-app bilingual translation fallback.
+/// Returns false when nothing could be served (caller passes through).
+fn serve_caption(
+    conn: &mut TcpStream,
+    key: &str,
+    url: &str,
+    auto: bool,
+    srv3_url: Option<&str>,
+    range: Option<(u64, Option<u64>)>,
+    head: bool,
+) -> std::io::Result<bool> {
+    if let Some((body, mime)) = caption_body(key, url, auto, srv3_url) {
+        super::captions::write_http_response(conn, &body, mime, range, head)?;
+        return Ok(true);
+    }
+    if range.is_none() && !head {
+        return stream_translated_caption(conn, key, url, auto);
+    }
+    Ok(false)
+}
+
 
 pub(super) fn hls_attr(line: &str, key: &str) -> Option<String> {
     // match KEY= at an attribute boundary (so AUDIO= doesn't hit "VIDEO-RANGE=..."-like names)
@@ -959,10 +1081,11 @@ fn serve(mut conn: TcpStream) -> std::io::Result<()> {
         // The srv3 version of a styled track, for an mpv that renders it (see local_caption).
         let srv3_url = param("srv3").and_then(lookup);
         return match caption {
-            Some((url, _, mime, _)) => match caption_body(rest, &url, mime == CAPTION_ASR, srv3_url.as_deref()) {
-                Some((body, mime)) => super::captions::write_http_response(&mut conn, &body, mime, range, method == "HEAD"),
+            Some((url, _, mime, _)) => match serve_caption(&mut conn, rest, &url, mime == CAPTION_ASR, srv3_url.as_deref(), range, method == "HEAD") {
+                Ok(true) => Ok(()),
                 // A failed normalization fetch should not disable captions.
-                None => serve_pass(&mut conn, &url, range, method == "HEAD"),
+                Ok(false) => serve_pass(&mut conn, &url, range, method == "HEAD"),
+                Err(err) => Err(err),
             },
             _ => conn.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
         };
