@@ -877,8 +877,8 @@ mod tests {
         assert_eq!(
             out,
             "WEBVTT\n\n\
-00:00:00.000 --> 00:00:01.000\nHello &amp; welcome\n译:Hello &amp; welcome\n\n\
-00:00:01.000 --> 00:00:02.500\nSecond line wrapped here\n译:Second line wrapped here\n\n"
+00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\nHello &amp; welcome\n\n\
+00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\nSecond line wrapped here\n\n"
         );
     }
 
