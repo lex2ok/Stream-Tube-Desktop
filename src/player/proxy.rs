@@ -433,13 +433,15 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
     (parts.len() == texts.len()).then_some(parts)
 }
 
-/// Translate one batch: LLM first, then Google gtx, then the source texts
-/// unchanged (bilingual rendering collapses identical lines to one).
+/// Translate one batch: Google gtx first (sub-second; the configured LLM
+/// takes 12-22s even for a two-line request and blows the 30s HTTP timeout
+/// on a full batch, which left captions blank), then LLM, then the source
+/// texts unchanged (bilingual rendering collapses identical lines to one).
 fn translate_batch(texts: &[String], tl: &str) -> Vec<String> {
-    if let Some(out) = translate_texts_llm(texts, tl).filter(|out| out.len() == texts.len()) {
+    if let Some(out) = translate_texts(texts, tl).filter(|out| out.len() == texts.len()) {
         return out;
     }
-    if let Some(out) = translate_texts(texts, tl).filter(|out| out.len() == texts.len()) {
+    if let Some(out) = translate_texts_llm(texts, tl).filter(|out| out.len() == texts.len()) {
         return out;
     }
     texts.to_vec()
@@ -482,12 +484,20 @@ fn stream_translated_caption(
     auto: bool,
 ) -> std::io::Result<bool> {
     let Some((source_url, tlang)) = strip_tlang(url) else { return Ok(false) };
+    crate::api::http::diag_log(&format!("caption fallback start tlang={tlang}"));
     let Some(rendered) = crate::api::http::get_bytes(&source_url, &[]).ok()
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
         .and_then(|text| super::captions::render_webvtt(&text, auto))
         .filter(|text| text.contains("-->"))
-    else { return Ok(false) };
-    let Some(cues) = super::captions::parse_rendered_webvtt(&rendered) else { return Ok(false) };
+    else {
+        crate::api::http::diag_log("caption fallback: source track fetch/render failed");
+        return Ok(false);
+    };
+    let Some(cues) = super::captions::parse_rendered_webvtt(&rendered) else {
+        crate::api::http::diag_log("caption fallback: cue parse failed");
+        return Ok(false);
+    };
+    crate::api::http::diag_log(&format!("caption fallback cues={}", cues.len()));
     let tl = google_tl(&tlang).to_string();
     let batches = caption_batches(&cues);
 
@@ -627,7 +637,9 @@ fn serve_caption(
         super::captions::write_http_response(conn, &body, mime, range, head)?;
         return Ok(true);
     }
-    if range.is_none() && !head {
+    if !head {
+        // mpv may probe with a Range header; a 200 chunked stream is still
+        // accepted, whereas refusing left translated captions blank.
         return stream_translated_caption(conn, key, url, auto);
     }
     Ok(false)
