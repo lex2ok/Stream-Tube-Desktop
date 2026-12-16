@@ -300,18 +300,7 @@ pub(crate) fn prefetch_caption(track: &crate::api::types::CaptionTrack) {
     if strip_tlang(&track.url).is_none() {
         return;
     }
-    let url = local_caption(track, false);
-    if !url.contains("/c/") {
-        return;
-    }
-    std::thread::spawn(move || {
-        let started = std::time::Instant::now();
-        let ok = crate::api::http::get_bytes(&url, &[]).is_ok();
-        crate::api::http::diag_log(&format!(
-            "caption prefetch done ok={ok} ms={}",
-            started.elapsed().as_millis()
-        ));
-    });
+    ensure_caption_producer(&track.url);
 }
 
 /// Render a caption track for mpv. Styled tracks are served as their srv3 version when mpv
@@ -537,24 +526,72 @@ fn caption_batches(cues: &[super::captions::RenderedCue]) -> Vec<(usize, usize)>
 /// land, chunked, so the opening segment reaches mpv without waiting for the
 /// whole track. The assembled body is cached for probes/reopens.
 /// Returns false when the fallback could not produce captions at all.
-fn stream_translated_caption(
-    conn: &mut TcpStream,
-    key: &str,
-    url: &str,
-    _auto: bool,
-) -> std::io::Result<bool> {
-    // mpv probes/reopens the same track several times; without dedup each
-    // reopen spawned its own parallel translation burst (3 streams x 8
-    // workers), which rate-limited gtx and blanked captions. Serialize
-    // translation: later callers wait, then serve the cached result.
-    static TRANSLATE_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = TRANSLATE_LOCK.lock();
-    if let Some((body, mime)) = cached_caption(key) {
-        super::captions::write_http_response(conn, &body, mime, None, false)?;
-        return Ok(true);
+struct CaptionProgress {
+    segments: Vec<String>,
+    done: bool,
+    ok: bool,
+}
+type SharedProgress = Arc<(Mutex<CaptionProgress>, parking_lot::Condvar)>;
+
+fn caption_progress_map() -> &'static Mutex<HashMap<String, SharedProgress>> {
+    static MAP: OnceLock<Mutex<HashMap<String, SharedProgress>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Start (or join) the background translation for a tlang track, keyed by
+/// the track URL itself. The old cache key was the per-registration proxy
+/// id, so a prefetch registered under one id could never serve mpv's
+/// request under another; and the old global lock made mpv wait for the
+/// whole track (~10s) even though the first segment was ready in ~1s.
+/// Segments are now published as they land and every consumer streams
+/// them in order.
+fn ensure_caption_producer(url: &str) -> SharedProgress {
+    {
+        let map = caption_progress_map().lock();
+        if let Some(shared) = map.get(url) {
+            return shared.clone();
+        }
     }
+    let shared: SharedProgress = Arc::new((
+        Mutex::new(CaptionProgress { segments: Vec::new(), done: false, ok: false }),
+        parking_lot::Condvar::new(),
+    ));
+    {
+        let mut map = caption_progress_map().lock();
+        if let Some(existing) = map.get(url) {
+            return existing.clone();
+        }
+        map.insert(url.to_string(), shared.clone());
+    }
+    crate::api::http::diag_log("caption producer start");
+    let url_owned = url.to_string();
+    let shared2 = shared.clone();
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let ok = produce_translated_caption(&url_owned, &shared2);
+        {
+            let mut prog = shared2.0.lock();
+            prog.done = true;
+            prog.ok = ok;
+        }
+        shared2.1.notify_all();
+        caption_progress_map().lock().remove(&url_owned);
+        crate::api::http::diag_log(&format!(
+            "caption producer done ok={ok} ms={}",
+            started.elapsed().as_millis()
+        ));
+    });
+    shared
+}
+
+fn publish_segment(shared: &SharedProgress, segment: String) {
+    shared.0.lock().segments.push(segment);
+    shared.1.notify_all();
+}
+
+fn produce_translated_caption(url: &str, shared: &SharedProgress) -> bool {
     let started = std::time::Instant::now();
-    let Some((source_url, tlang)) = strip_tlang(url) else { return Ok(false) };
+    let Some((source_url, tlang)) = strip_tlang(url) else { return false };
     let source_lang = source_url
         .split(['?', '&'])
         .find_map(|p| p.strip_prefix("lang="))
@@ -568,32 +605,26 @@ fn stream_translated_caption(
         .filter(|text| text.contains("-->"))
     else {
         crate::api::http::diag_log("caption fallback: source track fetch/render failed");
-        return Ok(false);
+        return false;
     };
     let Some(cues) = super::captions::parse_rendered_webvtt(&rendered)
         .map(super::captions::merge_sentence_cues) else {
         crate::api::http::diag_log("caption fallback: cue parse failed");
-        return Ok(false);
+        return false;
     };
     crate::api::http::diag_log(&format!("caption fallback cues={} source_ms={}", cues.len(), started.elapsed().as_millis()));
     let tl = google_tl(&tlang).to_string();
     let batches = caption_batches(&cues);
-
-    conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     let mut full = String::from("WEBVTT\n\n");
+    publish_segment(shared, full.clone());
     let mut complete = true;
-    write_chunk(conn, full.as_bytes())?;
-
-    // Translate the tiny opening batch alone first (no worker contention)
-    // and stream it immediately; the rest pre-translates in parallel.
-    let mut write_err: Option<std::io::Error> = None;
     if let Some(&(start, end)) = batches.first() {
         let texts: Vec<String> = cues[start..end].iter().map(|c| c.text.clone()).collect();
         let translated = translate_batch(&texts, &tl);
         complete &= translated.iter().all(|t| !t.trim().is_empty());
         let segment = super::captions::render_translated_cues(&cues[start..end], &translated);
         full.push_str(&segment);
-        write_err = write_chunk(conn, segment.as_bytes()).err();
+        publish_segment(shared, segment);
         crate::api::http::diag_log(&format!("caption first segment cues={} first_ms={}", end - start, started.elapsed().as_millis()));
     }
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
@@ -616,7 +647,6 @@ fn stream_translated_caption(
             });
         }
         drop(tx);
-        // Emit segments in cue order as soon as each is ready.
         let mut pending: std::collections::BTreeMap<usize, Vec<String>> = Default::default();
         let mut emit = 1;
         while emit < batches.len() {
@@ -625,9 +655,7 @@ fn stream_translated_caption(
                 complete &= translated.iter().all(|t| !t.trim().is_empty());
                 let segment = super::captions::render_translated_cues(&cues[start..end], &translated);
                 full.push_str(&segment);
-                if write_err.is_none() {
-                    write_err = write_chunk(conn, segment.as_bytes()).err();
-                }
+                publish_segment(shared, segment);
                 emit += 1;
             } else {
                 match rx.recv() {
@@ -637,18 +665,70 @@ fn stream_translated_caption(
             }
         }
     });
-    if write_err.is_none() {
-        write_chunk(conn, b"")?;
-    }
     if complete {
-        cache_caption(key, (full.into_bytes().into(), "text/vtt"));
+        cache_caption(url, (full.into_bytes().into(), "text/vtt"));
     } else {
         crate::api::http::diag_log("caption incomplete translation not cached");
     }
-    match write_err {
-        Some(err) => Err(err),
-        None => Ok(true),
+    true
+}
+
+fn stream_translated_caption(
+    conn: &mut TcpStream,
+    _key: &str,
+    url: &str,
+    _auto: bool,
+) -> std::io::Result<bool> {
+    let consumer_started = std::time::Instant::now();
+    if let Some((body, mime)) = cached_caption(url) {
+        crate::api::http::diag_log("caption cache hit");
+        super::captions::write_http_response(conn, &body, mime, None, false)?;
+        return Ok(true);
     }
+    let shared = ensure_caption_producer(url);
+    // Wait for the first real segment (or failure) before committing to a
+    // 200, so a failed producer still falls through to passthrough.
+    let mut index = 0usize;
+    {
+        let mut prog = shared.0.lock();
+        while prog.segments.len() < 2 && !prog.done {
+            shared.1.wait(&mut prog);
+        }
+        if prog.segments.len() < 2 {
+            return Ok(false);
+        }
+    }
+    conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
+    loop {
+        let segment = {
+            let mut prog = shared.0.lock();
+            loop {
+                if index < prog.segments.len() {
+                    let segment = prog.segments[index].clone();
+                    index += 1;
+                    break Some(segment);
+                }
+                if prog.done {
+                    break None;
+                }
+                shared.1.wait(&mut prog);
+            }
+        };
+        match segment {
+            Some(segment) => {
+                write_chunk(conn, segment.as_bytes())?;
+                if index == 2 {
+                    crate::api::http::diag_log(&format!(
+                        "caption consumer first_ms={}",
+                        consumer_started.elapsed().as_millis()
+                    ));
+                }
+            }
+            None => break,
+        }
+    }
+    write_chunk(conn, b"")?;
+    Ok(true)
 }
 
 fn write_chunk(conn: &mut TcpStream, bytes: &[u8]) -> std::io::Result<()> {

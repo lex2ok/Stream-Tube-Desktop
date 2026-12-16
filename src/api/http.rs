@@ -273,7 +273,7 @@ mod tests {
 }
 
 pub fn get_bytes(url: &str, headers: &[(&str, &str)]) -> Result<Vec<u8>> {
-    let mut req = agent().get(url);
+    let mut req = agent_for(url).get(url);
     for (k, v) in headers {
         req = req.header(*k, *v);
     }
