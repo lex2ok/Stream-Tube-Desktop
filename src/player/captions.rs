@@ -687,6 +687,7 @@ pub(super) fn merge_sentence_cues(cues: Vec<RenderedCue>) -> Vec<RenderedCue> {
     out
 }
 
+#[allow(dead_code)]
 fn sentence_count(text: &str) -> usize {
     let chars: Vec<char> = text.chars().collect();
     let mut n = 0;
@@ -702,6 +703,7 @@ fn sentence_count(text: &str) -> usize {
 
 /// Split text into `n` display chunks, snapping cuts to sentence/clause
 /// punctuation or spaces nearest the proportional target.
+#[allow(dead_code)]
 fn split_display(text: &str, n: usize) -> Vec<String> {
     let chars: Vec<char> = text.chars().collect();
     if n <= 1 || chars.len() <= n {
@@ -744,37 +746,24 @@ fn split_display(text: &str, n: usize) -> Vec<String> {
     chunks
 }
 
-/// Render cues in the translated language only (single Chinese display).
-/// A cue whose translation failed (empty or identical to source) is skipped
-/// entirely rather than showing English. Display splits long cues into short
-/// screens: at most two sentences and about two wrapped lines, time divided.
+/// Render cues bilingual: Chinese on one line, English on the line below.
+/// No short-screen splitting (long lines are fine, mpv wraps). A cue whose
+/// translation failed (empty or identical to source) is skipped entirely
+/// rather than showing English alone.
 pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]) -> String {
-    const MAX_SCREEN_CHARS: usize = 72;
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
-        let source = cue.text.trim();
-        let text = text.trim();
+        let source = cue.text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if text.is_empty() || text == source {
             continue;
         }
-        let screens = [
-            text.chars().count().div_ceil(MAX_SCREEN_CHARS),
-            sentence_count(text).div_ceil(2),
-        ].into_iter().max().unwrap_or(1);
-        let Some((start, end)) = cue_times(&cue.header).filter(|_| screens > 1) else {
-            let _ = writeln!(out, "{}", cue.header);
-            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
-            out.push('\n');
-            continue;
-        };
-        for (i, chunk) in split_display(text, screens).iter().enumerate() {
-            if chunk.is_empty() { continue; }
-            let s = start + (end - start) * i as u64 / screens as u64;
-            let e = start + (end - start) * (i as u64 + 1) / screens as u64;
-            let _ = writeln!(out, "{} --> {}", format_timestamp(s), format_timestamp(e.max(s + 1)));
-            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(chunk))));
-            out.push('\n');
+        let _ = writeln!(out, "{}", cue.header);
+        let _ = writeln!(out, "{}", escape_payload(&text));
+        if !source.is_empty() {
+            let _ = writeln!(out, "{}", escape_payload(&source));
         }
+        out.push('\n');
     }
     out
 }
@@ -946,26 +935,24 @@ mod tests {
         assert_eq!(
             out,
             "WEBVTT\n\n\
-00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\n\n\
-00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\n\n"
+00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\nHello &amp; welcome\n\n\
+00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\nSecond line wrapped here\n\n"
         );
     }
 
     #[test]
-    fn single_language_display_splits_long_cues_into_short_screens() {
+    fn bilingual_display_one_line_each_no_splitting() {
         let cues = vec![RenderedCue {
             header: "00:00:00.000 --> 00:00:09.000".into(),
             text: "Is this device the future of AI? What you're looking at here is the Meta Muse Charm. I got my hands on it a few days ago and I have been using it non-stop.".into(),
         }];
         let out = super::render_translated_cues(&cues, &["这个设备是人工智能的未来吗？您在这里看到的是 Meta Muse 吊饰。几天前我拿到了它，并且一直在不停地使用它。".into()]);
-        // Three sentences / long English -> at least two screens, time divided.
-        assert!(out.matches("-->").count() >= 2, "{out}");
-        assert!(out.contains("00:00:00.000 -->"), "{out}");
-        // Single Chinese only: no English source line anywhere.
-        assert!(!out.contains("Is this device"), "{out}");
-        for block in out.split("\n\n").filter(|b| b.contains("-->")) {
-            assert!(block.lines().count() <= 3, "{block}");
-        }
+        // One cue, no splitting: Chinese line above English line.
+        assert_eq!(out.matches("-->").count(), 1, "{out}");
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 3, "{out}");
+        assert!(lines[1].contains("这个设备"), "{out}");
+        assert!(lines[2].contains("Is this device"), "{out}");
     }
 
     #[test]
