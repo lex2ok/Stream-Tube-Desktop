@@ -121,6 +121,43 @@ fn agent() -> ureq::Agent {
     })
 }
 
+/// True for loopback/private/CGNAT (incl. Tailscale 100.64/10) hosts: such
+/// endpoints (e.g. a LAN/tailnet LLM gateway) must bypass the app proxy,
+/// which cannot route to them and hangs until timeout.
+pub fn is_private_url(url: &str) -> bool {
+    let host = url
+        .split("://")
+        .nth(1)
+        .unwrap_or(url)
+        .split(['/', ':', '?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => {
+            ip.is_loopback() || ip.is_private() || ip.is_link_local() || (ip.octets()[0] == 100 && (64..128).contains(&ip.octets()[1]))
+        }
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        Err(_) => false,
+    }
+}
+
+fn agent_for(url: &str) -> ureq::Agent {
+    if is_private_url(url) {
+        ureq::Agent::config_builder()
+            .timeout_global(Some(REQUEST_TIMEOUT))
+            .http_status_as_error(false)
+            .user_agent(BROWSER_UA)
+            .build()
+            .new_agent()
+    } else {
+        agent()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{IpFamily, NetworkAgent};
@@ -144,6 +181,16 @@ mod tests {
         settings.ipv4_only = true;
         let restored = cache.get(&settings, |builder| builder);
         assert_eq!(restored.config().ip_family(), IpFamily::Ipv4Only);
+    }
+
+    #[test]
+    fn private_urls_bypass_proxy() {
+        use super::is_private_url;
+        assert!(is_private_url("http://100.77.10.45:3425/v1/chat/completions"));
+        assert!(is_private_url("http://192.168.1.2:8080/v1"));
+        assert!(is_private_url("http://localhost:11434/v1"));
+        assert!(!is_private_url("https://api.openai.com/v1"));
+        assert!(!is_private_url("https://www.youtube.com/youtubei/v1/player"));
     }
 
     #[test]
@@ -343,13 +390,13 @@ fn post_json_once(
     fail_fast: bool,
 ) -> Result<Value> {
     let mut req = if fail_fast {
-        agent()
+        agent_for(url)
             .post(url)
             .config()
             .timeout_global(Some(Duration::from_secs(12)))
             .build()
     } else {
-        agent().post(url)
+        agent_for(url).post(url)
     }
     .header("Content-Type", "application/json");
     for (k, v) in headers {
