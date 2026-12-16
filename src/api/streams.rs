@@ -61,9 +61,15 @@ fn add_translated_caption_track(captions: &mut Vec<CaptionTrack>, target: &str) 
             .to_ascii_lowercase()
     };
     let target_base = base(target);
-    // a real track in the target language already exists (zh-Hans counts for
-    // zh-CN, en counts for en-GB, ...)
-    if captions.iter().any(|c| base(&c.lang) == target_base) {
+    // Bilingual display (target line over source line) only comes from the
+    // synthesized track's in-app translation path. A real target-language
+    // track (e.g. zh-Hans auto) is single-language, so synthesize anyway and
+    // let it win selection; the real track stays in the menu. Skip only
+    // when the speech itself is already in the target language.
+    if captions
+        .iter()
+        .any(|c| c.lang.ends_with("-orig") && base(&c.lang) == target_base)
+    {
         return;
     }
     // Source-track choice decides the bilingual "original" line, so it must
@@ -112,15 +118,19 @@ fn add_translated_caption_track(captions: &mut Vec<CaptionTrack>, target: &str) 
             format!("{label} (auto-translated)")
         }
     };
-    captions.push(CaptionTrack {
-        json3_url: source.json3_url.as_deref().map(with_tlang),
+    // Insert first with auto=false so pick_for_lang prefers this bilingual
+    // track over a real single-language target track (manual or auto).
+    // The proxy forces the rolling-caption fix for tlang tracks itself.
+    let json3_url = source.json3_url.as_deref().map(with_tlang);
+    let url = with_tlang(&source.url);
+    captions.insert(0, CaptionTrack {
+        json3_url,
         // styled srv3 rendering does not apply to a translated track
         srv3_url: None,
         lang: target.to_string(),
         name,
-        url: with_tlang(&source.url),
-        // auto=true routes through the rolling-caption fix in the local proxy
-        auto: true,
+        url,
+        auto: false,
     });
 }
 
@@ -1738,19 +1748,26 @@ mod tests {
         let mut captions = vec![track("en", true)];
         add_translated_caption_track(&mut captions, "zh-CN");
         assert_eq!(captions.len(), 2);
-        let t = &captions[1];
+        let t = &captions[0];
         assert_eq!(t.lang, "zh-CN");
-        assert!(t.auto);
+        assert!(!t.auto);
         assert!(t.srv3_url.is_none());
         assert!(t.url.ends_with("&fmt=vtt&tlang=zh-Hans"), "{}", t.url);
         assert!(t.json3_url.as_deref().unwrap().ends_with("&fmt=json3&tlang=zh-Hans"));
     }
 
     #[test]
-    fn translated_track_skipped_when_real_track_exists() {
-        // zh-Hans is a real Simplified Chinese track; no synthesis for zh-CN
+    fn translated_track_synthesized_even_when_real_track_exists() {
+        // Real zh-Hans is single-language; bilingual synthesized track is
+        // inserted first so selection prefers it, real track stays.
         let mut captions = vec![track("en", true), track("zh-Hans", false)];
         add_translated_caption_track(&mut captions, "zh-CN");
+        assert_eq!(captions.len(), 3);
+        assert_eq!(captions[0].lang, "zh-CN");
+        assert!(captions[0].url.contains("tlang=zh-Hans"));
+        // Speech already in target language: no synthesis.
+        let mut captions = vec![track("zh-orig", true), track("en", true)];
+        add_translated_caption_track(&mut captions, "zh");
         assert_eq!(captions.len(), 2);
         // "original" preference never synthesizes
         let mut captions = vec![track("en", true)];
@@ -1762,7 +1779,7 @@ mod tests {
     fn translated_track_prefers_original_asr_source() {
         let mut captions = vec![track("ja", false), track("en-orig", true), track("en", true)];
         add_translated_caption_track(&mut captions, "zh-TW");
-        let t = captions.last().unwrap();
+        let t = &captions[0];
         assert!(t.url.contains("lang=en-orig"), "{}", t.url);
         assert!(t.url.ends_with("&tlang=zh-Hant"), "{}", t.url);
     }
@@ -1773,12 +1790,12 @@ mod tests {
         // must still be English, not Bengali.
         let mut captions = vec![track("bn", true), track("en", true), track("ja", true)];
         add_translated_caption_track(&mut captions, "zh");
-        let t = captions.last().unwrap();
+        let t = &captions[0];
         assert!(t.url.contains("lang=en&"), "{}", t.url);
         // en-orig beats a plain en auto track and other -orig tracks
         let mut captions = vec![track("bn", true), track("ja-orig", true), track("en-orig", true)];
         add_translated_caption_track(&mut captions, "zh");
-        let t = captions.last().unwrap();
+        let t = &captions[0];
         assert!(t.url.contains("lang=en-orig"), "{}", t.url);
         // a track already carrying tlang= is a translation, not a source:
         // the real original ASR wins over an English translated track
@@ -1786,7 +1803,7 @@ mod tests {
         bn_translated.url = "https://www.youtube.com/api/timedtext?v=x&lang=bn&fmt=vtt&tlang=bn".into();
         let mut captions = vec![bn_translated, track("ja-orig", true)];
         add_translated_caption_track(&mut captions, "zh");
-        let t = captions.last().unwrap();
+        let t = &captions[0];
         assert!(t.url.contains("lang=ja-orig"), "{}", t.url);
     }
 
@@ -1806,7 +1823,7 @@ mod tests {
         // settings captions_lang can be the bare app-language code "zh"
         let mut captions = vec![track("en", true)];
         add_translated_caption_track(&mut captions, "zh");
-        let t = captions.last().unwrap();
+        let t = &captions[0];
         assert_eq!(t.lang, "zh");
         assert_eq!(t.name, "简体中文（自动翻译）");
         assert!(t.url.ends_with("&fmt=vtt&tlang=zh-Hans"), "{}", t.url);

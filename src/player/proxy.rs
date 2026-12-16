@@ -519,7 +519,7 @@ fn stream_translated_caption(
     conn: &mut TcpStream,
     key: &str,
     url: &str,
-    auto: bool,
+    _auto: bool,
 ) -> std::io::Result<bool> {
     // mpv probes/reopens the same track several times; without dedup each
     // reopen spawned its own parallel translation burst (3 streams x 8
@@ -542,7 +542,7 @@ fn stream_translated_caption(
     ));
     let Some(rendered) = crate::api::http::get_bytes(&source_url, &[]).ok()
         .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
-        .and_then(|text| super::captions::render_webvtt(&text, auto))
+        .and_then(|text| super::captions::render_webvtt(&text, true))
         .filter(|text| text.contains("-->"))
     else {
         crate::api::http::diag_log("caption fallback: source track fetch/render failed");
