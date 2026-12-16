@@ -744,54 +744,35 @@ fn split_display(text: &str, n: usize) -> Vec<String> {
     chunks
 }
 
-/// Render cues bilingual: translation first (Chinese on top), source below it. A cue whose
-/// translation is empty or identical to the source stays single-line. Translation happens on
-/// whole merged sentences, but display splits long cues into short screens: at most two
-/// sentences and about two wrapped lines per language, cue time divided evenly.
-pub(super) fn render_bilingual_cues(cues: &[RenderedCue], translated: &[String]) -> String {
-    const MAX_SCREEN_CHARS: usize = 72; // two wrapped lines at MAX_LINE_LEN=40
+/// Render cues in the translated language only (single Chinese display).
+/// A cue whose translation failed (empty or identical to source) is skipped
+/// entirely rather than showing English. Display splits long cues into short
+/// screens: at most two sentences and about two wrapped lines, time divided.
+pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]) -> String {
+    const MAX_SCREEN_CHARS: usize = 72;
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
         let source = cue.text.trim();
         let text = text.trim();
-        if source.is_empty() && text.is_empty() {
+        if text.is_empty() || text == source {
             continue;
         }
-        let bilingual = !source.is_empty() && !text.is_empty() && text != source;
         let screens = [
             text.chars().count().div_ceil(MAX_SCREEN_CHARS),
-            if bilingual { source.chars().count().div_ceil(MAX_SCREEN_CHARS) } else { 1 },
             sentence_count(text).div_ceil(2),
-            if bilingual { sentence_count(source).div_ceil(2) } else { 1 },
-        ]
-        .into_iter()
-        .max()
-        .unwrap_or(1);
+        ].into_iter().max().unwrap_or(1);
         let Some((start, end)) = cue_times(&cue.header).filter(|_| screens > 1) else {
             let _ = writeln!(out, "{}", cue.header);
-            if !text.is_empty() {
-                let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
-            }
-            if bilingual || text.is_empty() {
-                if !source.is_empty() {
-                    let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(source))));
-                }
-            }
+            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(text))));
             out.push('\n');
             continue;
         };
-        let zh_chunks = split_display(text, screens);
-        let en_chunks = if bilingual { split_display(source, screens) } else { vec![String::new()] };
-        for i in 0..screens {
+        for (i, chunk) in split_display(text, screens).iter().enumerate() {
+            if chunk.is_empty() { continue; }
             let s = start + (end - start) * i as u64 / screens as u64;
             let e = start + (end - start) * (i as u64 + 1) / screens as u64;
             let _ = writeln!(out, "{} --> {}", format_timestamp(s), format_timestamp(e.max(s + 1)));
-            if let Some(chunk) = zh_chunks.get(i).filter(|c| !c.is_empty()) {
-                let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(chunk))));
-            }
-            if let Some(chunk) = en_chunks.get(i).filter(|c| !c.is_empty()) {
-                let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(chunk))));
-            }
+            let _ = writeln!(out, "{}", escape_payload(&wrap_points(&wrap_lines(chunk))));
             out.push('\n');
         }
     }
@@ -820,7 +801,7 @@ pub(super) fn translate_rendered_webvtt(
                 any = true;
                 translated.extend(out);
             }
-            None => translated.extend(batch),
+            None => translated.extend(batch.iter().map(|_| String::new())),
         }
         start = end;
     }
@@ -828,7 +809,7 @@ pub(super) fn translate_rendered_webvtt(
         return None;
     }
     let mut out = String::from("WEBVTT\n\n");
-    out.push_str(&render_bilingual_cues(&cues, &translated));
+    out.push_str(&render_translated_cues(&cues, &translated));
     if out.len() > MAX_OUTPUT_BYTES {
         return None;
     }
@@ -965,28 +946,26 @@ mod tests {
         assert_eq!(
             out,
             "WEBVTT\n\n\
-00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\nHello &amp; welcome\n\n\
-00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\nSecond line wrapped here\n\n"
+00:00:00.000 --> 00:00:01.000\n译:Hello &amp; welcome\n\n\
+00:00:01.000 --> 00:00:02.500\n译:Second line wrapped here\n\n"
         );
     }
 
     #[test]
-    fn bilingual_display_splits_long_cues_into_short_screens() {
+    fn single_language_display_splits_long_cues_into_short_screens() {
         let cues = vec![RenderedCue {
             header: "00:00:00.000 --> 00:00:09.000".into(),
             text: "Is this device the future of AI? What you're looking at here is the Meta Muse Charm. I got my hands on it a few days ago and I have been using it non-stop.".into(),
         }];
-        let out = super::render_bilingual_cues(&cues, &["这个设备是人工智能的未来吗？您在这里看到的是 Meta Muse 吊饰。几天前我拿到了它，并且一直在不停地使用它。".into()]);
+        let out = super::render_translated_cues(&cues, &["这个设备是人工智能的未来吗？您在这里看到的是 Meta Muse 吊饰。几天前我拿到了它，并且一直在不停地使用它。".into()]);
         // Three sentences / long English -> at least two screens, time divided.
         assert!(out.matches("-->").count() >= 2, "{out}");
         assert!(out.contains("00:00:00.000 -->"), "{out}");
-        // No screen exceeds two lines per language (4 lines total + header).
+        // Single Chinese only: no English source line anywhere.
+        assert!(!out.contains("Is this device"), "{out}");
         for block in out.split("\n\n").filter(|b| b.contains("-->")) {
-            assert!(block.lines().count() <= 5, "{block}");
+            assert!(block.lines().count() <= 3, "{block}");
         }
-        // Chinese stays above English on the first screen.
-        let first = out.split("\n\n").next().unwrap();
-        assert!(first.find("这个设备").unwrap() < first.find("Is this").unwrap(), "{first}");
     }
 
     #[test]

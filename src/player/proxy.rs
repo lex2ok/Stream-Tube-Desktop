@@ -468,18 +468,20 @@ fn translate_texts_llm(texts: &[String], tl: &str) -> Option<Vec<String>> {
     (parts.len() == texts.len()).then_some(parts)
 }
 
-/// Translate one batch via Google gtx (sub-second, split-retry on failure).
-/// The configured LLM is deliberately NOT a fallback here: it takes 12-22s
-/// even for a two-line request and blows the 30s HTTP timeout on a full
-/// batch, which blocked the first segment and left captions blank. On total
-/// gtx failure the source texts pass through (bilingual rendering collapses
-/// identical lines to one), so subtitles still appear immediately.
+/// Translate one batch via Google gtx with retries. On total failure return
+/// empty strings (cues are skipped) — never fall back to source English,
+/// which occupied the first minute of playback. LLM is not a fallback: too slow.
 fn translate_batch(texts: &[String], tl: &str) -> Vec<String> {
-    if let Some(out) = translate_texts_split(texts, tl).filter(|out| out.len() == texts.len()) {
-        return out;
+    for attempt in 0..3 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(400 * attempt));
+        }
+        if let Some(out) = translate_texts_split(texts, tl).filter(|out| out.len() == texts.len()) {
+            return out;
+        }
     }
-    crate::api::http::diag_log(&format!("caption batch fell back to source cues={}", texts.len()));
-    texts.to_vec()
+    crate::api::http::diag_log(&format!("caption batch translation failed after retries cues={}", texts.len()));
+    vec![String::new(); texts.len()]
 }
 
 /// Split cue indices into translation batches of bounded total characters.
@@ -508,7 +510,7 @@ fn caption_batches(cues: &[super::captions::RenderedCue]) -> Vec<(usize, usize)>
 /// Fallback for a synthesized tlang track YouTube refuses to serve (the
 /// translated timedtext endpoint is widely 429-limited): fetch the source
 /// track instead, render it (rolling-caption fix included), and translate the
-/// clean cues in-app, bilingual (translation on top, source below). Batches
+/// clean cues in-app, single translated language. Batches
 /// translate in parallel and are written to the client in cue order as they
 /// land, chunked, so the opening segment reaches mpv without waiting for the
 /// whole track. The assembled body is cached for probes/reopens.
@@ -557,6 +559,7 @@ fn stream_translated_caption(
 
     conn.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/vtt; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n")?;
     let mut full = String::from("WEBVTT\n\n");
+    let mut complete = true;
     write_chunk(conn, full.as_bytes())?;
 
     // Translate the tiny opening batch alone first (no worker contention)
@@ -565,14 +568,15 @@ fn stream_translated_caption(
     if let Some(&(start, end)) = batches.first() {
         let texts: Vec<String> = cues[start..end].iter().map(|c| c.text.clone()).collect();
         let translated = translate_batch(&texts, &tl);
-        let segment = super::captions::render_bilingual_cues(&cues[start..end], &translated);
+        complete &= translated.iter().all(|t| !t.trim().is_empty());
+        let segment = super::captions::render_translated_cues(&cues[start..end], &translated);
         full.push_str(&segment);
         write_err = write_chunk(conn, segment.as_bytes()).err();
         crate::api::http::diag_log(&format!("caption first segment cues={} first_ms={}", end - start, started.elapsed().as_millis()));
     }
     let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<String>)>();
     let next = std::sync::atomic::AtomicUsize::new(1);
-    let workers = batches.len().saturating_sub(1).min(4);
+    let workers = batches.len().saturating_sub(1).min(2);
     std::thread::scope(|scope| {
         for _ in 0..workers {
             let tx = tx.clone();
@@ -596,7 +600,8 @@ fn stream_translated_caption(
         while emit < batches.len() {
             if let Some(translated) = pending.remove(&emit) {
                 let (start, end) = batches[emit];
-                let segment = super::captions::render_bilingual_cues(&cues[start..end], &translated);
+                complete &= translated.iter().all(|t| !t.trim().is_empty());
+                let segment = super::captions::render_translated_cues(&cues[start..end], &translated);
                 full.push_str(&segment);
                 if write_err.is_none() {
                     write_err = write_chunk(conn, segment.as_bytes()).err();
@@ -613,7 +618,11 @@ fn stream_translated_caption(
     if write_err.is_none() {
         write_chunk(conn, b"")?;
     }
-    cache_caption(key, (full.into_bytes().into(), "text/vtt"));
+    if complete {
+        cache_caption(key, (full.into_bytes().into(), "text/vtt"));
+    } else {
+        crate::api::http::diag_log("caption incomplete translation not cached");
+    }
     match write_err {
         Some(err) => Err(err),
         None => Ok(true),
@@ -698,7 +707,7 @@ fn serve_caption(
     head: bool,
 ) -> std::io::Result<bool> {
     // Synthesized tlang tracks are 429-limited and single-language anyway;
-    // bilingual display needs the source+gtx path, so skip the doomed
+    // translated display needs the source+gtx path, so skip the doomed
     // primary fetch (seconds of latency) and stream directly.
     if strip_tlang(url).is_some() {
         if head {
