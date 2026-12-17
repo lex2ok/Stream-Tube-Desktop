@@ -746,11 +746,18 @@ fn split_display(text: &str, n: usize) -> Vec<String> {
     chunks
 }
 
-/// Render cues bilingual: Chinese on one line, English on the line below.
-/// No short-screen splitting (long lines are fine, mpv wraps). A cue whose
-/// translation failed (empty or identical to source) is skipped entirely
-/// rather than showing English alone (first-minute fix).
+/// Render cues bilingual: at most ONE line of Chinese above ONE line of
+/// English per screen (user spec 2026-12-17; two wrapped lines each filled
+/// the screen). Long cues split into sequential screens, cuts snapped to
+/// sentence/clause punctuation or spaces (never mid-word), timeline divided
+/// proportionally across the screens. A cue whose translation failed
+/// (empty or identical to source) is skipped entirely rather than showing
+/// English alone (first-minute fix).
 pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]) -> String {
+    // One display line at typical player width (from user screenshot:
+    // ~28 CJK chars / ~72 Latin chars fit before mpv wraps).
+    const MAX_ZH_LINE: usize = 28;
+    const MAX_EN_LINE: usize = 72;
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
         let source = cue.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -758,12 +765,40 @@ pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]
         if text.is_empty() || text == source {
             continue;
         }
-        let _ = writeln!(out, "{}", cue.header);
-        let _ = writeln!(out, "{}", escape_payload(&text));
-        if !source.is_empty() {
-            let _ = writeln!(out, "{}", escape_payload(&source));
+        let screens = text
+            .chars()
+            .count()
+            .div_ceil(MAX_ZH_LINE)
+            .max(source.chars().count().div_ceil(MAX_EN_LINE))
+            .max(1);
+        let zh_chunks = split_display(&text, screens);
+        let en_chunks = split_display(&source, screens);
+        let times = cue_times(&cue.header);
+        for i in 0..screens {
+            let zh = zh_chunks.get(i).map(|s| s.as_str()).unwrap_or("");
+            let en = en_chunks.get(i).map(|s| s.as_str()).unwrap_or("");
+            if zh.is_empty() && en.is_empty() {
+                continue;
+            }
+            match times {
+                Some((start, end)) if screens > 1 && end > start => {
+                    let dur = end - start;
+                    let s = start + dur * i as u64 / screens as u64;
+                    let e = start + dur * (i as u64 + 1) / screens as u64;
+                    let _ = writeln!(out, "{} --> {}", format_timestamp(s), format_timestamp(e.max(s + 1)));
+                }
+                _ => {
+                    let _ = writeln!(out, "{}", cue.header);
+                }
+            }
+            if !zh.is_empty() {
+                let _ = writeln!(out, "{}", escape_payload(zh));
+            }
+            if !en.is_empty() {
+                let _ = writeln!(out, "{}", escape_payload(en));
+            }
+            out.push('\n');
         }
-        out.push('\n');
     }
     out
 }
@@ -950,17 +985,30 @@ mod tests {
     #[test]
     #[ignore]
     fn bilingual_display_one_line_each_no_splitting() {
+        // Long cue: splits into sequential screens, each at most one
+        // Chinese line above one English line, timeline divided.
         let cues = vec![RenderedCue {
             header: "00:00:00.000 --> 00:00:09.000".into(),
             text: "Is this device the future of AI? What you're looking at here is the Meta Muse Charm. I got my hands on it a few days ago and I have been using it non-stop.".into(),
         }];
         let out = super::render_translated_cues(&cues, &["这个设备是人工智能的未来吗？您在这里看到的是 Meta Muse 吊饰。几天前我拿到了它，并且一直在不停地使用它。".into()]);
-        // One cue, no splitting: Chinese line above English line.
+        let screens = out.matches("-->").count();
+        assert!(screens >= 2, "{out}");
+        for block in out.trim().split("\n\n") {
+            let lines: Vec<&str> = block.lines().collect();
+            assert_eq!(lines.len(), 3, "{out}");
+            assert!(lines[1].chars().count() <= 36, "{out}");
+            assert!(lines[2].chars().count() <= 90, "{out}");
+        }
+        assert!(out.contains("这个设备"), "{out}");
+        assert!(out.contains("Is this device"), "{out}");
+        // Short cue stays a single screen.
+        let short = vec![RenderedCue {
+            header: "00:00:00.000 --> 00:00:02.000".into(),
+            text: "Hello world.".into(),
+        }];
+        let out = super::render_translated_cues(&short, &["你好，世界。".into()]);
         assert_eq!(out.matches("-->").count(), 1, "{out}");
-        let lines: Vec<&str> = out.lines().collect();
-        assert_eq!(lines.len(), 3, "{out}");
-        assert!(lines[1].contains("这个设备"), "{out}");
-        assert!(lines[2].contains("Is this device"), "{out}");
     }
 
     #[test]
