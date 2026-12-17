@@ -128,7 +128,7 @@ fn pick_candidate(
         let Some(all) = entry.get("all").and_then(|a| a.as_array()) else {
             continue;
         };
-        let mut candidates: Vec<(bool, u64, String)> = all
+        let mut candidates: Vec<(bool, bool, u64, String)> = all
             .iter()
             .filter_map(|n| n.as_str())
             .filter(|name| {
@@ -159,16 +159,34 @@ fn pick_candidate(
                     .and_then(|d| d.as_u64())
                     .filter(|d| *d > 0)
                     .unwrap_or(9_999);
-                (alive, delay, name.to_string())
+                (alive, region_of(name) == region_of(now), delay, name.to_string())
             })
             .collect();
-        // Alive first, then lowest measured delay.
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
-        if let Some((_, _, to)) = candidates.into_iter().next() {
+        // Alive first, then a different region (flagged exits cluster by
+        // region/provider segment: Singapore01->03->05 stays flagged),
+        // then lowest measured delay.
+        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        if let Some((_, _, _, to)) = candidates.into_iter().next() {
             return Some((group.clone(), now.to_string(), to));
         }
     }
     None
+}
+
+/// Region label of a node name: text before 高速/专线/节点 etc, emoji and
+/// digits stripped （新加坡高速05 -> 新加坡， 台湾高速02 -> 台湾）.
+fn region_of(name: &str) -> String {
+    let cut = ["高速", "专线", "节点", "BGP", "|", " "]
+        .iter()
+        .filter_map(|m| name.find(m))
+        .min()
+        .unwrap_or(name.len());
+    name[..cut]
+        .chars()
+        .filter(|c| !c.is_ascii_digit() && !c.is_ascii_punctuation())
+        .collect::<String>()
+        .trim()
+        .to_string()
 }
 
 /// Subscription info entries masquerading as nodes （剩余流量/到期时间/…).
