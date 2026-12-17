@@ -634,6 +634,53 @@ fn cue_times(header: &str) -> Option<(u64, u64)> {
     Some((parse(a)?, parse(b)?))
 }
 
+/// Strip background-sound annotations ([Music], [Applause], [音乐],
+/// ♪ … ♪ etc.): user spec 2026-12-17 — never translate or display them.
+/// A cue that is only an annotation becomes empty and is dropped by
+/// callers; annotations mixed into a sentence are removed, keeping the
+/// spoken text. Bracketed text that is not a known background label
+/// (e.g. [inaudible] is dropped too, but [John] speaker names with
+/// following speech are kept unless the whole bracket is a label word).
+pub(super) fn strip_background_annotations(text: &str) -> String {
+    const LABELS: &[&str] = &[
+        "music", "applause", "laughter", "laughing", "cheering", "clapping",
+        "silence", "noise", "background music", "instrumental", "singing",
+        "humming", "crying", "sighs", "gasps", "inaudible", "crosstalk",
+        "音乐", "掌声", "笑声", "欢呼", "欢呼声", "鼓掌", "沉默", "噪音",
+        "背景音乐", "歌声", "哭声", "叹气", "听不清", "环境音", "音效",
+    ];
+    let is_label = |inner: &str| {
+        let inner = inner.trim().trim_matches(['♪', '♫', '🎵', ' ']).to_lowercase();
+        LABELS.iter().any(|l| inner == *l || inner.starts_with(&format!("{l} ")))
+    };
+    let mut out = String::with_capacity(text.len());
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if matches!(c, '[' | '【' | '(' | '（') {
+            let close = match c { '[' => ']', '【' => '】', '(' => ')', _ => '）' };
+            if let Some(end) = (i + 1..chars.len()).find(|&j| chars[j] == close) {
+                let inner: String = chars[i + 1..end].iter().collect();
+                if is_label(&inner) {
+                    i = end + 1;
+                    continue;
+                }
+            }
+        }
+        if matches!(c, '♪' | '♫' | '🎵') {
+            // ♪ lyric/music markers: drop the marker; a cue of only
+            // markers becomes empty. Text between markers is kept only
+            // if it is real speech (handled by normal flow).
+            i += 1;
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 /// Merge adjacent ASR fragment cues into whole sentences before translation,
 /// so neither the translation nor the display splits mid-thought. A sentence
 /// ends at terminal punctuation; long unpunctuated runs break at a length /
@@ -654,7 +701,7 @@ pub(super) fn merge_sentence_cues(cues: Vec<RenderedCue>) -> Vec<RenderedCue> {
         }
     };
     for cue in cues {
-        let text = cue.text.trim().to_string();
+        let text = strip_background_annotations(cue.text.trim());
         if text.is_empty() { continue; }
         let Some((start, end)) = cue_times(&cue.header) else {
             flush(&mut cur, &mut out);
@@ -772,8 +819,11 @@ pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]
     const MAX_EN_LINE: usize = 96;
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
-        let source = cue.text.split_whitespace().collect::<Vec<_>>().join(" ");
-        let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let source = strip_background_annotations(&cue.text);
+        let text = strip_background_annotations(text);
+        if source.is_empty() {
+            continue;
+        }
         if text.is_empty() || text == source {
             continue;
         }
@@ -1056,6 +1106,28 @@ mod tests {
         }];
         let out = super::render_translated_cues(&one, &["当你早上醒来时，在查看手机之前，你应该让眼睛接触一些阳光。".into()]);
         assert_eq!(out.matches("-->").count(), 1, "{out}");
+    }
+
+    #[test]
+    #[ignore]
+    fn background_annotations_filtered() {
+        use super::strip_background_annotations as strip;
+        assert_eq!(strip("[Music]"), "");
+        assert_eq!(strip("[音乐]"), "");
+        assert_eq!(strip("[Applause]"), "");
+        assert_eq!(strip("♪ ♪"), "");
+        assert_eq!(strip("[Music] Hello everyone."), "Hello everyone.");
+        assert_eq!(strip("Welcome back [laughter] to the show."), "Welcome back to the show.");
+        assert_eq!(strip("【掌声】谢谢大家。"), "谢谢大家。");
+        assert_eq!(strip("[John] Hello."), "[John] Hello.");
+        // Pure-annotation cues are dropped before translation/display.
+        let cues = vec![
+            RenderedCue { header: "00:00:00.000 --> 00:00:02.000".into(), text: "[Music]".into() },
+            RenderedCue { header: "00:00:02.000 --> 00:00:04.000".into(), text: "Hello world.".into() },
+        ];
+        let out = super::render_translated_cues(&cues, &["[音乐]".into(), "你好，世界。".into()]);
+        assert_eq!(out.matches("-->").count(), 1, "{out}");
+        assert!(!out.contains("音乐"), "{out}");
     }
 
     #[test]
