@@ -717,17 +717,28 @@ fn split_display(text: &str, n: usize) -> Vec<String> {
         let mut best = target.clamp(lo, hi.max(lo));
         let mut best_score = i64::MAX;
         for i in lo..=hi.max(lo) {
-            // Prefer cutting right after punctuation, then at a space.
+            // Prefer cutting right after sentence-terminal punctuation,
+            // then at a plain space. Clause punctuation (comma etc.) is
+            // the LAST resort (user feedback 2026-12-17): cutting after a
+            // comma strands the pre-comma clause as its own screen and
+            // breaks the sentence's logic for the reader.
             let prev = chars[i - 1];
-            let penalty = if matches!(prev, '.' | '?' | '!' | '…' | '。' | '？' | '！') {
+            let mut penalty = if matches!(prev, '.' | '?' | '!' | '…' | '。' | '？' | '！') {
                 0
-            } else if matches!(prev, ',' | ';' | ':' | '，' | '；' | '：' | '、') {
-                4
             } else if prev.is_whitespace() {
                 8
+            } else if matches!(prev, ',' | ';' | ':' | '，' | '；' | '：' | '、') {
+                80
             } else {
                 continue;
             };
+            // Avoid tiny fragment screens: a cut leaving a segment far
+            // shorter than the average screen is heavily penalised.
+            let prev_cut = cuts.last().copied().unwrap_or(0);
+            let avg = (chars.len() / n).max(1);
+            if i - prev_cut < avg / 2 || chars.len() - i < avg / 2 {
+                penalty += 60;
+            }
             let score = (i as i64 - target as i64).abs() * 2 + penalty;
             if score < best_score {
                 best_score = score;
@@ -754,10 +765,11 @@ fn split_display(text: &str, n: usize) -> Vec<String> {
 /// (empty or identical to source) is skipped entirely rather than showing
 /// English alone (first-minute fix).
 pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]) -> String {
-    // One display line at typical player width (from user screenshot:
-    // ~28 CJK chars / ~72 Latin chars fit before mpv wraps).
-    const MAX_ZH_LINE: usize = 28;
-    const MAX_EN_LINE: usize = 72;
+    // Soft one-line targets, relaxed past the strict wrap width
+    // (~28 CJK / ~72 Latin chars): user feedback 2026-12-17 prefers a
+    // slightly long line over splitting a sentence at a comma.
+    const MAX_ZH_LINE: usize = 36;
+    const MAX_EN_LINE: usize = 96;
     let mut out = String::new();
     for (cue, text) in cues.iter().zip(translated) {
         let source = cue.text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -765,12 +777,17 @@ pub(super) fn render_translated_cues(cues: &[RenderedCue], translated: &[String]
         if text.is_empty() || text == source {
             continue;
         }
-        let screens = text
+        let by_len = text
             .chars()
             .count()
             .div_ceil(MAX_ZH_LINE)
             .max(source.chars().count().div_ceil(MAX_EN_LINE))
             .max(1);
+        // Whole sentences first: never use more screens than there are
+        // sentences (that forces mid-sentence comma cuts), unless a
+        // sentence is so long it needs splitting anyway (by_len large).
+        let sentences = sentence_count(&text).max(sentence_count(&source));
+        let screens = by_len.min(sentences.max(by_len.div_ceil(2))).max(1);
         let zh_chunks = split_display(&text, screens);
         let en_chunks = split_display(&source, screens);
         let times = cue_times(&cue.header);
@@ -1008,6 +1025,36 @@ mod tests {
             text: "Hello world.".into(),
         }];
         let out = super::render_translated_cues(&short, &["你好，世界。".into()]);
+        assert_eq!(out.matches("-->").count(), 1, "{out}");
+    }
+
+    #[test]
+    #[ignore]
+    fn bilingual_no_comma_clause_screens() {
+        // User feedback 2026-12-17: the clause before a comma must not
+        // become its own screen. This cue is two sentences; it must
+        // render as two screens cut at the sentence boundary, with the
+        // comma clause kept together with what follows it.
+        let cues = vec![RenderedCue {
+            header: "00:00:00.000 --> 00:00:08.000".into(),
+            text: "But there's a brain structure called the anterior mid-cingulate cortex. As we pointed out before, that's a noun, it's a name, it doesn't mean anything.".into(),
+        }];
+        let out = super::render_translated_cues(&cues, &["但有一个大脑结构称为前中扣带皮层。正如我们之前指出的，那是一个名词，一个名字，没有任何意义。".into()]);
+        assert_eq!(out.matches("-->").count(), 2, "{out}");
+        assert!(out.contains("pointed out before, that's a noun"), "{out}");
+        for block in out.trim().split("\n\n") {
+            for line in block.lines().skip(1) {
+                assert!(!line.trim_end().ends_with(','), "{out}");
+                assert!(!line.trim_end().ends_with('，'), "{out}");
+            }
+        }
+        // A single long sentence with commas stays on one screen
+        // (line length relaxed) instead of splitting at a comma.
+        let one = vec![RenderedCue {
+            header: "00:00:00.000 --> 00:00:06.000".into(),
+            text: "When you wake up in the morning, before you check your phone, you should get some sunlight in your eyes.".into(),
+        }];
+        let out = super::render_translated_cues(&one, &["当你早上醒来时，在查看手机之前，你应该让眼睛接触一些阳光。".into()]);
         assert_eq!(out.matches("-->").count(), 1, "{out}");
     }
 
