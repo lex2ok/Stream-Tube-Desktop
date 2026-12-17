@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod auth;
+pub mod clash;
 pub mod history;
 pub mod http;
 pub mod innertube;

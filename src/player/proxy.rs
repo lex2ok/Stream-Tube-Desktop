@@ -595,7 +595,8 @@ fn publish_segment(shared: &SharedProgress, segment: String) {
 /// without captions. Failures are logged by kind/status only: the signed
 /// track URL must never reach the log.
 fn fetch_rendered_caption(url: &str, label: &str) -> Option<String> {
-    for attempt in 1..=3u32 {
+    let mut rotated = false;
+    for attempt in 1..=4u32 {
         match crate::api::http::get_bytes(url, &[]) {
             Ok(raw) => {
                 let rendered = std::str::from_utf8(&raw).ok()
@@ -605,7 +606,7 @@ fn fetch_rendered_caption(url: &str, label: &str) -> Option<String> {
                     return rendered;
                 }
                 crate::api::http::diag_log(&format!(
-                    "caption {label} attempt {attempt}/3 unusable body bytes={}",
+                    "caption {label} attempt {attempt}/4 unusable body bytes={}",
                     raw.len()
                 ));
             }
@@ -625,16 +626,26 @@ fn fetch_rendered_caption(url: &str, label: &str) -> Option<String> {
                     "fetch-error".to_string()
                 };
                 crate::api::http::diag_log(&format!(
-                    "caption {label} attempt {attempt}/3 failed kind={kind}"
+                    "caption {label} attempt {attempt}/4 failed kind={kind}"
                 ));
                 // A definitive HTTP refusal (429/403) will not heal in
-                // a second; only retry transport-level failures.
+                // a second on the same exit: timedtext rate-limits the
+                // flagged address itself. Rotate the Clash exit node
+                // once and retry through the fresh address; other HTTP
+                // refusals give up as before.
+                if kind == "http-429" || kind == "http-403" {
+                    if !rotated && crate::api::clash::rotate_exit("caption-429") {
+                        rotated = true;
+                        continue;
+                    }
+                    return None;
+                }
                 if kind.starts_with("http-") {
                     return None;
                 }
             }
         }
-        if attempt < 3 {
+        if attempt < 4 {
             std::thread::sleep(std::time::Duration::from_millis(800 * u64::from(attempt)));
         }
     }

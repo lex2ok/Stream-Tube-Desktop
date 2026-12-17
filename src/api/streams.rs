@@ -183,11 +183,36 @@ pub fn prefetch_on_hover(video_id: &str) {
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
-    let res = resolve_once(video_id);
+    let mut res = resolve_once(video_id);
+    // YouTube flags individual exit addresses: every backend is refused as
+    // anonymous (LOGIN_REQUIRED / "not a bot") while the connection is
+    // healthy. Rotating the Clash exit node and retrying is what fixes it;
+    // cap at two rotations per open so a genuinely sign-in-only video does
+    // not churn through the node list (the rotator also enforces a
+    // cooldown and remembers tried nodes).
+    for _ in 0..2 {
+        match &res {
+            Err(e) if anonymous_blocked(&format!("{e:#}")) => {
+                if !super::clash::rotate_exit("playback-blocked") {
+                    break;
+                }
+                res = resolve_once(video_id);
+            }
+            _ => break,
+        }
+    }
     match res {
         Err(e) if bot_check(&format!("{e:#}")) => with_other_family(video_id, e),
         other => other,
     }
+}
+
+/// Whether the refusal smells like a flagged exit address (worth rotating
+/// nodes for), as opposed to a video that truly needs a signed-in viewer
+/// (age-restricted etc.), where a new exit changes nothing.
+fn anonymous_blocked(error: &str) -> bool {
+    let e = error.to_ascii_lowercase();
+    e.contains("login_required") || e.contains("not a bot")
 }
 
 /// "Sign in to confirm you're not a bot": YouTube flagged this network's address.
