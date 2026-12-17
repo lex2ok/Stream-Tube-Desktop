@@ -589,6 +589,58 @@ fn publish_segment(shared: &SharedProgress, segment: String) {
     shared.1.notify_all();
 }
 
+/// Fetch a timedtext track and render it, retrying transient failures.
+/// This network drops connections mid-response (`io: unexpected end of
+/// file`) often enough that a single attempt regularly left a whole video
+/// without captions. Failures are logged by kind/status only: the signed
+/// track URL must never reach the log.
+fn fetch_rendered_caption(url: &str, label: &str) -> Option<String> {
+    for attempt in 1..=3u32 {
+        match crate::api::http::get_bytes(url, &[]) {
+            Ok(raw) => {
+                let rendered = std::str::from_utf8(&raw).ok()
+                    .and_then(|text| super::captions::render_webvtt(text, true))
+                    .filter(|text| text.contains("-->"));
+                if rendered.is_some() {
+                    return rendered;
+                }
+                crate::api::http::diag_log(&format!(
+                    "caption {label} attempt {attempt}/3 unusable body bytes={}",
+                    raw.len()
+                ));
+            }
+            Err(err) => {
+                let msg = format!("{err:#}");
+                let kind = if let Some(rest) = msg.strip_prefix("HTTP ") {
+                    format!("http-{}", rest.split_whitespace().next().unwrap_or("?"))
+                } else if msg.contains("unexpected end of file") {
+                    "io-eof".to_string()
+                } else if msg.contains("timed out") || msg.contains("timeout") {
+                    "timeout".to_string()
+                } else if msg.contains("dns") || msg.contains("resolve") {
+                    "dns".to_string()
+                } else if msg.contains("connect") {
+                    "connect".to_string()
+                } else {
+                    "fetch-error".to_string()
+                };
+                crate::api::http::diag_log(&format!(
+                    "caption {label} attempt {attempt}/3 failed kind={kind}"
+                ));
+                // A definitive HTTP refusal (429/403) will not heal in
+                // a second; only retry transport-level failures.
+                if kind.starts_with("http-") {
+                    return None;
+                }
+            }
+        }
+        if attempt < 3 {
+            std::thread::sleep(std::time::Duration::from_millis(800 * u64::from(attempt)));
+        }
+    }
+    None
+}
+
 fn produce_translated_caption(url: &str, shared: &SharedProgress) -> bool {
     let started = std::time::Instant::now();
     let Some((source_url, tlang)) = strip_tlang(url) else { return false };
@@ -599,12 +651,20 @@ fn produce_translated_caption(url: &str, shared: &SharedProgress) -> bool {
     crate::api::http::diag_log(&format!(
         "caption fallback start tlang={tlang} source_lang={source_lang}"
     ));
-    let Some(rendered) = crate::api::http::get_bytes(&source_url, &[]).ok()
-        .and_then(|raw| std::str::from_utf8(&raw).ok().map(str::to_string))
-        .and_then(|text| super::captions::render_webvtt(&text, true))
-        .filter(|text| text.contains("-->"))
-    else {
+    let Some(rendered) = fetch_rendered_caption(&source_url, "source") else {
         crate::api::http::diag_log("caption fallback: source track fetch/render failed");
+        // Degraded fallback: if this exit serves YouTube's own translated
+        // track, Chinese-only beats no captions at all. Not cached, so
+        // the next open retries the bilingual path.
+        if let Some(direct) = fetch_rendered_caption(url, "tlang-direct") {
+            crate::api::http::diag_log("caption tlang-direct fallback published");
+            publish_segment(shared, "WEBVTT\n\n".to_string());
+            publish_segment(
+                shared,
+                direct.strip_prefix("WEBVTT\n\n").unwrap_or(&direct).to_string(),
+            );
+            return true;
+        }
         return false;
     };
     let Some(cues) = super::captions::parse_rendered_webvtt(&rendered)
