@@ -183,6 +183,16 @@ pub fn prefetch_on_hover(video_id: &str) {
 }
 
 fn resolve(video_id: &str) -> Result<StreamInfo> {
+    // Serialize resolution: hover-prefetch and the click that follows used
+    // to resolve concurrently, each rotating the exit node under the
+    // other, so no single exit ever got a clean full attempt and the
+    // player spun through the node list (diag 2026-12-17: interleaved
+    // playback-blocked rotations with cooldown skips).
+    static RESOLVING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+    let _guard = RESOLVING.lock();
+    if let Some(info) = cache_get(video_id) {
+        return Ok(info);
+    }
     let mut res = resolve_once(video_id);
     // YouTube flags individual exit addresses: every backend is refused as
     // anonymous (LOGIN_REQUIRED / "not a bot") while the connection is

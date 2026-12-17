@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 /// Minimum gap between two rotations, so a burst of failing videos cannot
 /// churn through the whole node list.
-const COOLDOWN: Duration = Duration::from_secs(8);
+const COOLDOWN: Duration = Duration::from_secs(3);
 /// After this long without a rotation the tried-node memory resets: an exit
 /// flagged an hour ago may well be clean again.
 const TRIED_RESET: Duration = Duration::from_secs(600);
@@ -45,21 +45,36 @@ fn state() -> &'static parking_lot::Mutex<RotateState> {
 /// than [`ROTATE_TIMEOUT`]; failures are logged by kind only.
 pub fn rotate_exit(reason: &str) -> bool {
     {
-        let mut st = state().lock();
-        if let Some(last) = st.last {
-            if last.elapsed() < COOLDOWN {
-                super::http::diag_log(&format!(
-                    "clash rotate skipped ({reason}): cooldown"
-                ));
-                return false;
-            }
-            if last.elapsed() > TRIED_RESET {
-                st.tried.clear();
-                st.tried_regions.clear();
+        // Wait out the cooldown instead of giving up: returning false made
+        // the caller abandon its retry budget, so a video opened right
+        // after another rotation spun and landed on the blocked page
+        // without ever trying a fresh exit (diag 2026-12-17).
+        loop {
+            let wait = {
+                let mut st = state().lock();
+                match st.last {
+                    Some(last) if last.elapsed() < COOLDOWN => {
+                        Some(COOLDOWN - last.elapsed())
+                    }
+                    Some(last) => {
+                        if last.elapsed() > TRIED_RESET {
+                            st.tried.clear();
+                            st.tried_regions.clear();
+                        }
+                        st.last = Some(Instant::now());
+                        None
+                    }
+                    None => {
+                        st.last = Some(Instant::now());
+                        None
+                    }
+                }
+            };
+            match wait {
+                Some(d) => std::thread::sleep(d),
+                None => break,
             }
         }
-        // Claim the slot up front so concurrent failures rotate once.
-        st.last = Some(Instant::now());
     }
     let (tried, tried_regions): (HashSet<String>, HashSet<String>) = {
         let st = state().lock();
