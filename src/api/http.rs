@@ -245,6 +245,15 @@ mod tests {
     }
 
     #[test]
+    fn flagged_exit_detection() {
+        use super::flagged_exit_reason;
+        assert_eq!(flagged_exit_reason("HTTP 403: Sorry (exit flagged)"), Some("innertube-403"));
+        assert_eq!(flagged_exit_reason("HTTP 429: too many"), Some("innertube-429"));
+        assert_eq!(flagged_exit_reason("HTTP 403: forbidden"), None);
+        assert_eq!(flagged_exit_reason("HTTP 400: bad"), None);
+    }
+
+    #[test]
     fn tracking_requests_do_not_follow_redirects() {
         use std::io::{BufRead, BufReader, Write};
         use std::net::TcpListener;
@@ -348,9 +357,13 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
     let is_browse = url.contains("/youtubei/v1/browse")
         || url.contains("/youtubei/v1/player")
         || url.contains("/youtubei/v1/next");
-    let attempts: u32 = if is_browse { 3 } else { 1 };
+    let is_youtubei = url.contains("/youtubei/v1/");
+    let mut attempts: u32 = if is_browse { 3 } else { 1 };
+    let mut rotations: u32 = 0;
     let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 1..=attempts {
+    let mut attempt: u32 = 0;
+    while attempt < attempts {
+        attempt += 1;
         let started = std::time::Instant::now();
         match post_json_once(url, &payload, headers, is_browse) {
             Ok(v) => {
@@ -371,6 +384,20 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
                     e
                 ));
                 let msg = format!("{e:#}");
+                // Flagged exit: comments/next/browse answer Google's
+                // 403 "Sorry..." page (or 429) while playback may still
+                // work. Rotate the Clash exit and retry this request,
+                // same cooldown/tried memory as playback/captions.
+                if is_youtubei && rotations < 2 {
+                    if let Some(reason) = flagged_exit_reason(&msg) {
+                        if super::clash::rotate_exit(reason) {
+                            rotations += 1;
+                            attempts += 1;
+                            last_err = Some(e);
+                            continue;
+                        }
+                    }
+                }
                 let http_4xx = (400..500).any(|s| msg.contains(&format!("HTTP {s}")));
                 last_err = Some(e);
                 if attempt == attempts || (http_4xx && !msg.contains("HTTP 429")) {
@@ -381,6 +408,18 @@ pub fn post_json(url: &str, body: &Value, headers: &[(&str, &str)]) -> Result<Va
         }
     }
     Err(last_err.expect("at least one attempt"))
+}
+
+/// Reason string when an InnerTube error means the exit address is
+/// flagged (403 Sorry page / 429), worth rotating nodes for.
+fn flagged_exit_reason(msg: &str) -> Option<&'static str> {
+    if msg.contains("HTTP 429") {
+        Some("innertube-429")
+    } else if msg.contains("HTTP 403") && (msg.contains("Sorry") || msg.contains("sorry")) {
+        Some("innertube-403")
+    } else {
+        None
+    }
 }
 
 fn post_json_once(
@@ -412,6 +451,11 @@ fn post_json_once(
         .limit(64 * 1024 * 1024)
         .read_to_string()?;
     if status >= 400 {
+        // Google's flagged-exit page is a wall of HTML; keep the marker
+        // (rotation detection + a readable UI error), drop the markup.
+        if status == 403 && text.contains("<title>Sorry") {
+            return Err(anyhow!("HTTP 403: Sorry (exit flagged by YouTube)"));
+        }
         return Err(anyhow!("HTTP {status}: {}", text.chars().take(300).collect::<String>()));
     }
     serde_json::from_str(&text).context("invalid json")
