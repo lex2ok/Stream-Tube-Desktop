@@ -43,7 +43,23 @@ fn state() -> &'static parking_lot::Mutex<RotateState> {
 /// Move the Clash selector group to a fresh node. Returns true when the
 /// switch was accepted and the caller should retry. Never blocks longer
 /// than [`ROTATE_TIMEOUT`]; failures are logged by kind only.
+static PLAYBACK_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Mark whether a video stream has resolved and playback is starting.
+/// While active, rotation is suppressed: switching exit mid-playback
+/// breaks mpv's live connections (diag 2026-12-17).
+pub fn set_playback_active(active: bool) {
+    PLAYBACK_ACTIVE.store(active, std::sync::atomic::Ordering::SeqCst);
+}
+
 pub fn rotate_exit(reason: &str) -> bool {
+    if PLAYBACK_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        super::http::diag_log(&format!(
+            "clash rotate skipped ({reason}): playback active"
+        ));
+        return false;
+    }
     {
         // Wait out the cooldown instead of giving up: returning false made
         // the caller abandon its retry budget, so a video opened right

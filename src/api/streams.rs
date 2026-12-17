@@ -190,7 +190,9 @@ fn resolve(video_id: &str) -> Result<StreamInfo> {
     // playback-blocked rotations with cooldown skips).
     static RESOLVING: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
     let _guard = RESOLVING.lock();
+    super::clash::set_playback_active(false);
     if let Some(info) = cache_get(video_id) {
+        super::clash::set_playback_active(true);
         return Ok(info);
     }
     let mut res = resolve_once(video_id);
@@ -211,10 +213,14 @@ fn resolve(video_id: &str) -> Result<StreamInfo> {
             _ => break,
         }
     }
-    match res {
+    let out = match res {
         Err(e) if bot_check(&format!("{e:#}")) => with_other_family(video_id, e),
         other => other,
+    };
+    if out.is_ok() {
+        super::clash::set_playback_active(true);
     }
+    out
 }
 
 /// Whether the refusal smells like a flagged exit address (worth rotating
