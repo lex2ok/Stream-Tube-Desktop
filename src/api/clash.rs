@@ -30,12 +30,13 @@ const ROTATE_TIMEOUT: Duration = Duration::from_secs(6);
 struct RotateState {
     last: Option<Instant>,
     tried: HashSet<String>,
+    tried_regions: HashSet<String>,
 }
 
 fn state() -> &'static parking_lot::Mutex<RotateState> {
     static STATE: OnceLock<parking_lot::Mutex<RotateState>> = OnceLock::new();
     STATE.get_or_init(|| {
-        parking_lot::Mutex::new(RotateState { last: None, tried: HashSet::new() })
+        parking_lot::Mutex::new(RotateState { last: None, tried: HashSet::new(), tried_regions: HashSet::new() })
     })
 }
 
@@ -54,21 +55,27 @@ pub fn rotate_exit(reason: &str) -> bool {
             }
             if last.elapsed() > TRIED_RESET {
                 st.tried.clear();
+                st.tried_regions.clear();
             }
         }
         // Claim the slot up front so concurrent failures rotate once.
         st.last = Some(Instant::now());
     }
-    let tried: HashSet<String> = state().lock().tried.clone();
+    let (tried, tried_regions): (HashSet<String>, HashSet<String>) = {
+        let st = state().lock();
+        (st.tried.clone(), st.tried_regions.clone())
+    };
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let _ = tx.send(rotate_inner(&tried));
+        let _ = tx.send(rotate_inner(&tried, &tried_regions));
     });
     match rx.recv_timeout(ROTATE_TIMEOUT) {
         Ok(Ok((group, from, to))) => {
             let mut st = state().lock();
             st.tried.insert(from.clone());
             st.tried.insert(to.clone());
+            st.tried_regions.insert(region_of(&from));
+            st.tried_regions.insert(region_of(&to));
             super::http::diag_log(&format!(
                 "clash rotate ({reason}): {group} {from} -> {to}"
             ));
@@ -85,7 +92,7 @@ pub fn rotate_exit(reason: &str) -> bool {
     }
 }
 
-fn rotate_inner(tried: &HashSet<String>) -> Result<(String, String, String), String> {
+fn rotate_inner(tried: &HashSet<String>, tried_regions: &HashSet<String>) -> Result<(String, String, String), String> {
     let body = controller_request("GET", "/proxies", None)?;
     let json: serde_json::Value =
         serde_json::from_str(&body).map_err(|_| "bad-json".to_string())?;
@@ -93,7 +100,7 @@ fn rotate_inner(tried: &HashSet<String>) -> Result<(String, String, String), Str
         .get("proxies")
         .and_then(|p| p.as_object())
         .ok_or("no-proxies")?;
-    let (group, from, to) = pick_candidate(proxies, tried).ok_or("no-candidate")?;
+    let (group, from, to) = pick_candidate(proxies, tried, tried_regions).ok_or("no-candidate")?;
     let payload = serde_json::json!({ "name": to }).to_string();
     let path = format!("/proxies/{}", percent_encode(&group));
     controller_request("PUT", &path, Some(&payload))?;
@@ -107,6 +114,7 @@ fn rotate_inner(tried: &HashSet<String>) -> Result<(String, String, String), Str
 fn pick_candidate(
     proxies: &serde_json::Map<String, serde_json::Value>,
     tried: &HashSet<String>,
+    tried_regions: &HashSet<String>,
 ) -> Option<(String, String, String)> {
     let mut groups: Vec<&String> = proxies
         .iter()
@@ -128,7 +136,7 @@ fn pick_candidate(
         let Some(all) = entry.get("all").and_then(|a| a.as_array()) else {
             continue;
         };
-        let mut candidates: Vec<(bool, bool, u64, String)> = all
+        let mut candidates: Vec<(bool, bool, bool, u64, String)> = all
             .iter()
             .filter_map(|n| n.as_str())
             .filter(|name| {
@@ -159,14 +167,23 @@ fn pick_candidate(
                     .and_then(|d| d.as_u64())
                     .filter(|d| *d > 0)
                     .unwrap_or(9_999);
-                (alive, region_of(name) == region_of(now), delay, name.to_string())
+                (alive, tried_regions.contains(&region_of(name)), region_of(name) == region_of(now), delay, name.to_string())
             })
             .collect();
-        // Alive first, then a different region (flagged exits cluster by
-        // region/provider segment: Singapore01->03->05 stays flagged),
-        // then lowest measured delay.
-        candidates.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
-        if let Some((_, _, _, to)) = candidates.into_iter().next() {
+        // Alive first, then a region not yet tried this session, then a
+        // different region than current, then lowest measured delay.
+        // Flagged exits cluster by region/provider segment, and the
+        // lowest-delay nodes are all in the same few nearby regions
+        // (Singapore/Japan/Hong Kong): without the tried-region memory
+        // rotation cycles inside that cluster forever and never reaches
+        // a clean far region (Taiwan/US/UK).
+        candidates.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.cmp(&b.2))
+                .then(a.3.cmp(&b.3))
+        });
+        if let Some((_, _, _, _, to)) = candidates.into_iter().next() {
             return Some((group.clone(), now.to_string(), to));
         }
     }
@@ -329,7 +346,7 @@ mod tests {
             "美国01": {"type": "Shadowsocks", "alive": true, "history": [{"delay": 60}]},
             "剩余流量：511 GB": {"type": "Shadowsocks", "alive": true, "history": [{"delay": 1}]}
         }}));
-        let (group, from, to) = pick_candidate(&p, &HashSet::new()).unwrap();
+        let (group, from, to) = pick_candidate(&p, &HashSet::new(), &HashSet::new()).unwrap();
         assert_eq!(group, "良心云");
         assert_eq!(from, "新加坡05");
         assert_eq!(to, "美国01");
@@ -345,8 +362,25 @@ mod tests {
             "D": {"type": "Shadowsocks", "alive": true, "history": [{"delay": 70}]}
         }}));
         let tried: HashSet<String> = ["D".to_string()].into_iter().collect();
-        let (_, _, to) = pick_candidate(&p, &tried).unwrap();
+        let (_, _, to) = pick_candidate(&p, &tried, &HashSet::new()).unwrap();
         assert_eq!(to, "C");
+    }
+
+    #[test]
+    fn prefers_untried_region_over_low_delay_tried_region() {
+        let p = proxies(serde_json::json!({"proxies": {
+            "良心云": {"type": "Selector", "now": "新加坡05", "all": ["新加坡05", "日本04", "香港02", "台湾01"]},
+            "新加坡05": {"type": "Vless", "alive": true, "history": [{"delay": 90}]},
+            "日本04": {"type": "Vless", "alive": true, "history": [{"delay": 105}]},
+            "香港02": {"type": "Vless", "alive": true, "history": [{"delay": 109}]},
+            "台湾01": {"type": "Vless", "alive": true, "history": [{"delay": 410}]}
+        }}));
+        let tried_regions: HashSet<String> =
+            ["新加坡".to_string(), "日本".to_string(), "香港".to_string()]
+                .into_iter()
+                .collect();
+        let (_, _, to) = pick_candidate(&p, &HashSet::new(), &tried_regions).unwrap();
+        assert_eq!(to, "台湾01");
     }
 
     #[test]
@@ -358,7 +392,7 @@ mod tests {
             "C": {"type": "Shadowsocks", "alive": true, "history": []},
             "D": {"type": "Shadowsocks", "alive": true, "history": []}
         }}));
-        assert!(pick_candidate(&p, &HashSet::new()).is_none());
+        assert!(pick_candidate(&p, &HashSet::new(), &HashSet::new()).is_none());
     }
 
     #[test]

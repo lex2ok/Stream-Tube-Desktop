@@ -187,10 +187,10 @@ fn resolve(video_id: &str) -> Result<StreamInfo> {
     // YouTube flags individual exit addresses: every backend is refused as
     // anonymous (LOGIN_REQUIRED / "not a bot") while the connection is
     // healthy. Rotating the Clash exit node and retrying is what fixes it;
-    // cap at two rotations per open so a genuinely sign-in-only video does
+    // cap at four rotations per open so a genuinely sign-in-only video does
     // not churn through the node list (the rotator also enforces a
     // cooldown and remembers tried nodes).
-    for _ in 0..2 {
+    for _ in 0..4 {
         match &res {
             Err(e) if anonymous_blocked(&format!("{e:#}")) => {
                 if !super::clash::rotate_exit("playback-blocked") {
